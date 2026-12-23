@@ -8,7 +8,7 @@ from flask import Blueprint, request, jsonify
 import logging
 
 import config
-from services.weight_event_service import process_weight_event
+from services.weight_event_service import process_weight_event, validate_weight_event_payload
 
 dev_api = Blueprint("dev_api", __name__)
 _logger = logging.getLogger(__name__)
@@ -48,20 +48,9 @@ def simulate_weight_event():
         }), 403
 
     data = request.get_json(silent=True)
-    if not data:
-        return jsonify({"success": False, "message": "JSON request body required"}), 400
-
-    required = ["event_id", "sensor_id"]
-    for field in required:
-        if not data.get(field):
-            return jsonify({"success": False, "message": f"{field} is required"}), 400
-
-    # Require at least raw_weight_g/previous_weight_g or weight_delta_g
-    if "weight_delta_g" not in data and ("raw_weight_g" not in data or "previous_weight_g" not in data):
-        return jsonify({
-            "success": False,
-            "message": "Provide weight_delta_g or both raw_weight_g and previous_weight_g"
-        }), 400
+    is_valid, err_msg = validate_weight_event_payload(data)
+    if not is_valid:
+        return jsonify({"success": False, "message": err_msg}), 400
 
     try:
         result = process_weight_event(data, state_mgr=_state_mgr)

@@ -26,6 +26,11 @@ def add_item(session_id: str, product_id: str, quantity: int = 1,
     session = ShoppingSession.query.filter_by(session_id=session_id).first()
     if not session:
         return {"success": False, "message": f"Session {session_id} not found"}
+    if session.status not in ("ACTIVE", "PENDING_PAYMENT"):
+        return {
+            "success": False,
+            "message": f"Session {session_id} is {session.status} and cannot be modified",
+        }
 
     try:
         item = ShoppingCartItem.query.filter_by(
@@ -65,6 +70,15 @@ def add_item(session_id: str, product_id: str, quantity: int = 1,
 def remove_item(session_id: str, product_id: str, quantity: int = 1,
                 sensor_id: Optional[str] = None) -> Dict[str, Any]:
     """Remove or decrement a product from the cart. Never allows negative quantity."""
+    session = ShoppingSession.query.filter_by(session_id=session_id).first()
+    if not session:
+        return {"success": False, "message": f"Session {session_id} not found"}
+    if session.status not in ("ACTIVE", "PENDING_PAYMENT"):
+        return {
+            "success": False,
+            "message": f"Session {session_id} is {session.status} and cannot be modified",
+        }
+
     try:
         item = ShoppingCartItem.query.filter_by(
             session_id=session_id, product_id=product_id
@@ -131,6 +145,8 @@ def get_cart(session_id: str) -> Dict[str, Any]:
         "item_count": item_count,
         "subtotal": str(subtotal),
         "total": str(total),
+        "currency": "INR",
+        "currency_symbol": config.CURRENCY_SYMBOL,
     }
 
     if tax > 0:

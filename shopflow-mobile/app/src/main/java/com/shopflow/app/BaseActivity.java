@@ -33,10 +33,12 @@ public abstract class BaseActivity extends AppCompatActivity {
     private ConnectivityManager connectivityManager;
     private ConnectivityManager.NetworkCallback networkCallback;
     private boolean isCallbackRegistered = false;
+    private boolean wasNetworkConnected = true;
 
     @Override
     protected void onCreate(@Nullable Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        com.shopflow.app.network.ApiClient.init(this);
         setupEdgeToEdge();
         connectivityManager = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
         initNetworkCallback();
@@ -134,8 +136,12 @@ public abstract class BaseActivity extends AppCompatActivity {
             @Override
             public void onAvailable(@NonNull Network network) {
                 runOnUiThread(() -> {
+                    boolean transitioned = !wasNetworkConnected;
+                    wasNetworkConnected = true;
                     hideNoInternetOverlay();
-                    onNetworkRestored();
+                    if (transitioned) {
+                        onNetworkRestored();
+                    }
                 });
             }
 
@@ -143,8 +149,12 @@ public abstract class BaseActivity extends AppCompatActivity {
             public void onLost(@NonNull Network network) {
                 runOnUiThread(() -> {
                     if (!NetworkUtils.isInternetConnected(BaseActivity.this)) {
+                        boolean transitioned = wasNetworkConnected;
+                        wasNetworkConnected = false;
                         showNoInternetOverlay();
-                        onNetworkLost();
+                        if (transitioned) {
+                            onNetworkLost();
+                        }
                     }
                 });
             }
@@ -154,11 +164,19 @@ public abstract class BaseActivity extends AppCompatActivity {
                 boolean hasInternet = capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET);
                 runOnUiThread(() -> {
                     if (hasInternet) {
+                        boolean transitioned = !wasNetworkConnected;
+                        wasNetworkConnected = true;
                         hideNoInternetOverlay();
-                        onNetworkRestored();
+                        if (transitioned) {
+                            onNetworkRestored();
+                        }
                     } else if (!NetworkUtils.isInternetConnected(BaseActivity.this)) {
+                        boolean transitioned = wasNetworkConnected;
+                        wasNetworkConnected = false;
                         showNoInternetOverlay();
-                        onNetworkLost();
+                        if (transitioned) {
+                            onNetworkLost();
+                        }
                     }
                 });
             }
@@ -168,9 +186,10 @@ public abstract class BaseActivity extends AppCompatActivity {
     @Override
     protected void onStart() {
         super.onStart();
+        wasNetworkConnected = NetworkUtils.isInternetConnected(this);
         registerNetworkMonitor();
         // Check current connectivity
-        if (!NetworkUtils.isInternetConnected(this)) {
+        if (!wasNetworkConnected) {
             showNoInternetOverlay();
         } else {
             hideNoInternetOverlay();

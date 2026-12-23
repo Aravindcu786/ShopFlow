@@ -212,9 +212,9 @@ public class FaceFrameAnalyzer implements ImageAnalysis.Analyzer {
 
         if (Math.abs(eulerY) <= 15.0f) {
             detectedPose = PoseType.FRONT;
-        } else if (eulerY > 18.0f && eulerY <= 50.0f) {
+        } else if (eulerY > 15.0f && eulerY <= 55.0f) {
             detectedPose = PoseType.LEFT;
-        } else if (eulerY < -18.0f && eulerY >= -50.0f) {
+        } else if (eulerY < -15.0f && eulerY >= -55.0f) {
             detectedPose = PoseType.RIGHT;
         } else {
             detectedPose = PoseType.UNKNOWN;
@@ -366,33 +366,56 @@ public class FaceFrameAnalyzer implements ImageAnalysis.Analyzer {
             Image image = imageProxy.getImage();
             if (image == null) return null;
 
+            int width = imageProxy.getWidth();
+            int height = imageProxy.getHeight();
             Image.Plane[] planes = image.getPlanes();
             ByteBuffer yBuffer = planes[0].getBuffer();
             ByteBuffer uBuffer = planes[1].getBuffer();
             ByteBuffer vBuffer = planes[2].getBuffer();
 
-            int ySize = yBuffer.remaining();
-            int uSize = uBuffer.remaining();
-            int vSize = vBuffer.remaining();
+            int yRowStride = planes[0].getRowStride();
+            int yPixelStride = planes[0].getPixelStride();
+            int uRowStride = planes[1].getRowStride();
+            int uPixelStride = planes[1].getPixelStride();
+            int vRowStride = planes[2].getRowStride();
+            int vPixelStride = planes[2].getPixelStride();
 
-            byte[] nv21 = new byte[ySize + uSize + vSize];
-            yBuffer.get(nv21, 0, ySize);
-            vBuffer.get(nv21, ySize, vSize);
-            uBuffer.get(nv21, ySize + vSize, uSize);
+            byte[] nv21 = new byte[width * height + (width * height) / 2];
 
-            YuvImage yuvImage = new YuvImage(
-                    nv21,
-                    ImageFormat.NV21,
-                    imageProxy.getWidth(),
-                    imageProxy.getHeight(),
-                    null
-            );
+            // Copy Y plane respecting rowStride and pixelStride
+            int pos = 0;
+            if (yPixelStride == 1 && yRowStride == width) {
+                yBuffer.rewind();
+                yBuffer.get(nv21, 0, width * height);
+                pos = width * height;
+            } else {
+                for (int row = 0; row < height; row++) {
+                    for (int col = 0; col < width; col++) {
+                        nv21[pos++] = yBuffer.get(row * yRowStride + col * yPixelStride);
+                    }
+                }
+            }
+
+            // Copy interleaved VU plane (NV21) respecting rowStride and pixelStride
+            int chromaHeight = height / 2;
+            int chromaWidth = width / 2;
+            for (int row = 0; row < chromaHeight; row++) {
+                for (int col = 0; col < chromaWidth; col++) {
+                    int vIndex = row * vRowStride + col * vPixelStride;
+                    int uIndex = row * uRowStride + col * uPixelStride;
+                    nv21[pos++] = vBuffer.get(vIndex);
+                    nv21[pos++] = uBuffer.get(uIndex);
+                }
+            }
+
+            YuvImage yuvImage = new YuvImage(nv21, ImageFormat.NV21, width, height, null);
 
             ByteArrayOutputStream out = new ByteArrayOutputStream();
-            yuvImage.compressToJpeg(new Rect(0, 0, imageProxy.getWidth(), imageProxy.getHeight()), 90, out);
+            yuvImage.compressToJpeg(new Rect(0, 0, width, height), 90, out);
             byte[] jpegBytes = out.toByteArray();
 
             Bitmap bitmap = BitmapFactory.decodeByteArray(jpegBytes, 0, jpegBytes.length);
+            if (bitmap == null) return null;
 
             int rotation = imageProxy.getImageInfo().getRotationDegrees();
             if (rotation != 0) {

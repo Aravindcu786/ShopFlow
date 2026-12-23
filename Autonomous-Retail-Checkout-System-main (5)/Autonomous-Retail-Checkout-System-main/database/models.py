@@ -1,6 +1,6 @@
-from datetime import datetime
 from pgvector.sqlalchemy import Vector
 from database.connection import db
+from utils.time_utils import format_ist, to_ist_iso, utc_now_naive
 
 
 class Customer(db.Model):
@@ -19,9 +19,9 @@ class Customer(db.Model):
     face_encoding = db.Column(db.Text, nullable=True)
     face_enrolled = db.Column(db.Boolean, default=False, nullable=False)
     is_active = db.Column(db.Boolean, default=True, nullable=False)
-    created_at = db.Column(db.DateTime, default=datetime.utcnow, nullable=False)
+    created_at = db.Column(db.DateTime, default=utc_now_naive, nullable=False)
     updated_at = db.Column(
-        db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False
+        db.DateTime, default=utc_now_naive, onupdate=utc_now_naive, nullable=False
     )
 
     embeddings = db.relationship("FaceEmbedding", backref="customer", uselist=False)
@@ -39,8 +39,11 @@ class Customer(db.Model):
             "phone": self.phone,
             "face_enrolled": self.face_enrolled,
             "is_active": self.is_active,
-            "created_at": self.created_at.isoformat() if self.created_at else None,
-            "updated_at": self.updated_at.isoformat() if self.updated_at else None,
+            "created_at": to_ist_iso(self.created_at),
+            "updated_at": to_ist_iso(self.updated_at),
+            "created_at_ist": format_ist(self.created_at),
+            "updated_at_ist": format_ist(self.updated_at),
+            "timezone": "Asia/Kolkata",
         }
 
     def __repr__(self):
@@ -58,7 +61,7 @@ class FaceEmbedding(db.Model):
     front_embedding = db.Column(Vector(512), nullable=False)
     left_embedding = db.Column(Vector(512), nullable=True)
     right_embedding = db.Column(Vector(512), nullable=True)
-    created_at = db.Column(db.DateTime, default=datetime.utcnow, nullable=False)
+    created_at = db.Column(db.DateTime, default=utc_now_naive, nullable=False)
 
     def __repr__(self):
         return f"<FaceEmbedding customer_id={self.customer_id}>"
@@ -78,8 +81,8 @@ class ShoppingSession(db.Model):
     customer_id = db.Column(db.String(64), nullable=False, index=True)
     status = db.Column(db.String(32), nullable=False, default="ACTIVE")
     camera1_track_id = db.Column(db.Integer, nullable=True)
-    started_at = db.Column(db.DateTime, default=datetime.utcnow, nullable=False)
-    updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False)
+    started_at = db.Column(db.DateTime, default=utc_now_naive, nullable=False)
+    updated_at = db.Column(db.DateTime, default=utc_now_naive, onupdate=utc_now_naive, nullable=False)
     exit_detected_at = db.Column(db.DateTime, nullable=True)
     payment_status = db.Column(db.String(32), nullable=False, default="PENDING")
     exit_allowed = db.Column(db.Boolean, default=False, nullable=False)
@@ -91,18 +94,23 @@ class ShoppingSession(db.Model):
     # Valid statuses: ACTIVE, PENDING_PAYMENT, PAID, COMPLETED, CANCELLED
 
     def to_dict(self):
-        """Serialize session to JSON-friendly dictionary."""
+        """Serialize session to JSON-friendly dictionary with IST timestamps."""
         return {
             "session_id": self.session_id,
             "customer_id": self.customer_id,
             "status": self.status,
             "camera1_track_id": self.camera1_track_id,
-            "started_at": self.started_at.isoformat() if self.started_at else None,
-            "updated_at": self.updated_at.isoformat() if self.updated_at else None,
-            "exit_detected_at": self.exit_detected_at.isoformat() if self.exit_detected_at else None,
+            "started_at": to_ist_iso(self.started_at),
+            "updated_at": to_ist_iso(self.updated_at),
+            "exit_detected_at": to_ist_iso(self.exit_detected_at),
+            "completed_at": to_ist_iso(self.completed_at),
+            "started_at_ist": format_ist(self.started_at),
+            "updated_at_ist": format_ist(self.updated_at),
+            "exit_detected_at_ist": format_ist(self.exit_detected_at),
+            "completed_at_ist": format_ist(self.completed_at),
+            "timezone": "Asia/Kolkata",
             "payment_status": self.payment_status,
             "exit_allowed": self.exit_allowed,
-            "completed_at": self.completed_at.isoformat() if self.completed_at else None,
         }
 
 
@@ -116,9 +124,10 @@ class Product(db.Model):
     name = db.Column(db.String(256), nullable=False)
     price = db.Column(db.Numeric(10, 2), nullable=False)
     unit_weight_g = db.Column(db.Float, nullable=False)
+    weight_tolerance_g = db.Column(db.Float, default=20.0, nullable=False)
     active = db.Column(db.Boolean, default=True, nullable=False)
-    created_at = db.Column(db.DateTime, default=datetime.utcnow, nullable=False)
-    updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False)
+    created_at = db.Column(db.DateTime, default=utc_now_naive, nullable=False)
+    updated_at = db.Column(db.DateTime, default=utc_now_naive, onupdate=utc_now_naive, nullable=False)
 
     def to_dict(self):
         """Serialize product to JSON-friendly dictionary."""
@@ -128,6 +137,7 @@ class Product(db.Model):
             "name": self.name,
             "price": str(self.price),
             "unit_weight_g": self.unit_weight_g,
+            "weight_tolerance_g": self.weight_tolerance_g,
             "active": self.active,
         }
 
@@ -140,7 +150,7 @@ class SensorProductMapping(db.Model):
     sensor_id = db.Column(db.String(64), unique=True, nullable=False, index=True)
     product_id = db.Column(db.String(64), db.ForeignKey("products.product_id"), nullable=False)
     active = db.Column(db.Boolean, default=True, nullable=False)
-    created_at = db.Column(db.DateTime, default=datetime.utcnow, nullable=False)
+    created_at = db.Column(db.DateTime, default=utc_now_naive, nullable=False)
 
     product = db.relationship("Product", backref="sensor_mappings")
 
@@ -156,7 +166,7 @@ class WeightEvent(db.Model):
     previous_weight_g = db.Column(db.Float, nullable=False)
     weight_delta_g = db.Column(db.Float, nullable=False)
     direction = db.Column(db.String(16), nullable=False)  # ADD, REMOVE, UNKNOWN
-    event_timestamp = db.Column(db.DateTime, default=datetime.utcnow, nullable=False)
+    event_timestamp = db.Column(db.DateTime, default=utc_now_naive, nullable=False)
     product_id = db.Column(db.String(64), nullable=True)
     customer_id = db.Column(db.String(64), nullable=True)
     session_id = db.Column(db.String(64), db.ForeignKey("shopping_sessions.session_id"), nullable=True)
@@ -164,12 +174,12 @@ class WeightEvent(db.Model):
     processing_status = db.Column(db.String(32), nullable=False, default="PENDING")
     association_confidence = db.Column(db.Float, nullable=True)
     association_method = db.Column(db.String(128), nullable=True)
-    created_at = db.Column(db.DateTime, default=datetime.utcnow, nullable=False)
+    created_at = db.Column(db.DateTime, default=utc_now_naive, nullable=False)
 
     # processing_status: PENDING, RESOLVED, UNRESOLVED, DUPLICATE, IGNORED
 
     def to_dict(self):
-        """Serialize weight event to JSON-friendly dictionary."""
+        """Serialize weight event to JSON-friendly dictionary with IST timestamps."""
         return {
             "event_id": self.event_id,
             "sensor_id": self.sensor_id,
@@ -177,7 +187,9 @@ class WeightEvent(db.Model):
             "previous_weight_g": self.previous_weight_g,
             "weight_delta_g": self.weight_delta_g,
             "direction": self.direction,
-            "event_timestamp": self.event_timestamp.isoformat() if self.event_timestamp else None,
+            "event_timestamp": to_ist_iso(self.event_timestamp),
+            "event_timestamp_ist": format_ist(self.event_timestamp),
+            "timezone": "Asia/Kolkata",
             "product_id": self.product_id,
             "customer_id": self.customer_id,
             "session_id": self.session_id,
@@ -199,7 +211,7 @@ class ShoppingCartItem(db.Model):
     unit_price = db.Column(db.Numeric(10, 2), nullable=False)
     subtotal = db.Column(db.Numeric(10, 2), nullable=False, default=0)
     last_sensor_id = db.Column(db.String(64), nullable=True)
-    updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False)
+    updated_at = db.Column(db.DateTime, default=utc_now_naive, onupdate=utc_now_naive, nullable=False)
 
     product = db.relationship("Product", backref="cart_items")
 

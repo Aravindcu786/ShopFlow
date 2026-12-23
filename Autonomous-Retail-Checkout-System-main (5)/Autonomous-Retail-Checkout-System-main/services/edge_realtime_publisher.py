@@ -92,10 +92,15 @@ class EdgeRealtimePublisher:
         payload_str = json.dumps(transaction_event)
         topic = f"{self.topic_prefix}/{shelf_id}/transaction"
 
-        # 1. Publish to MQTT for Edge Mesh / Store Aggregator
+        # 1. Publish to MQTT for Edge Mesh / Store Aggregator (timed up to PUBACK when wait_for_puback=True)
+        mqtt_ns = 0
         if self._mqtt_client and self._connected:
             try:
-                self._mqtt_client.publish(topic, payload=payload_str, qos=1, retain=False)
+                _t_mqtt = time.perf_counter_ns()
+                msg_info = self._mqtt_client.publish(topic, payload=payload_str, qos=1, retain=False)
+                if hasattr(msg_info, "wait_for_publish"):
+                    msg_info.wait_for_publish(timeout=1.0)
+                mqtt_ns = time.perf_counter_ns() - _t_mqtt
                 logger.info(f"[MQTT] Published to {topic}: {transaction_event.get('transaction_type')}")
             except Exception as e:
                 logger.error(f"[MQTT] Publish error: {e}")
@@ -106,10 +111,12 @@ class EdgeRealtimePublisher:
         quantity = transaction_event.get("quantity", 0)
 
         cart_mutation_result = None
+        cart_ns = 0
         if session_id and product_id and quantity > 0:
             try:
                 from services.cart_service import add_item, remove_item
 
+                _t_cart = time.perf_counter_ns()
                 if txn_type == "PICK":
                     cart_mutation_result = add_item(
                         session_id=session_id,
@@ -126,11 +133,18 @@ class EdgeRealtimePublisher:
                         sensor_id=shelf_id,
                     )
                     logger.info(f"[CART SYNC] Removed {quantity}x {product_id} from session {session_id}")
+                cart_ns = time.perf_counter_ns() - _t_cart
 
             except ImportError:
                 logger.debug("[CART SYNC] Cart service not available in standalone mode.")
             except Exception as ex:
                 logger.error(f"[CART SYNC] Failed to update cart: {ex}")
+
+        from services.latency_profiler import get_latency_profiler
+        _prof = get_latency_profiler()
+        _prof.record_stage("mqtt_puback", mqtt_ns)
+        _prof.record_stage("cart_db_commit", cart_ns)
+        _prof.record_stage("cart_commit_total", mqtt_ns + cart_ns)
 
         # 3. Trigger WebSocket or Dashboard notification callback
         if self.on_cart_update_callback:

@@ -81,11 +81,18 @@
             android:textSize="12sp" />
     </LinearLayout>
 
-    <!-- Dynamic History Items Container -->
-    <LinearLayout
-        android:id="@+id/llHistoryItemsContainer"
+    <!-- Dynamic History Items Container (scrollable for many visits) -->
+    <androidx.core.widget.NestedScrollView
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:orientation="vertical" />
+        android:fillViewport="false"
+        android:overScrollMode="ifContentScrolls">
+
+        <LinearLayout
+            android:id="@+id/llHistoryItemsContainer"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical" />
+    </androidx.core.widget.NestedScrollView>
 
 </LinearLayout>

@@ -48,12 +48,12 @@ public class ShoppingHistoryItem {
             return null;
         }
 
-        String sessionId = json.optString("session_id", "");
-        String customerId = json.optString("customer_id", "");
-        String status = json.optString("status", "COMPLETED");
-        String paymentStatus = json.optString("payment_status", "PAID");
-        String startedAt = json.optString("started_at", "");
-        String completedAt = json.optString("completed_at", "");
+        String sessionId = optSafeString(json, "session_id", "");
+        String customerId = optSafeString(json, "customer_id", "");
+        String status = optSafeString(json, "status", "COMPLETED");
+        String paymentStatus = optSafeString(json, "payment_status", "PAID");
+        String startedAt = optSafeString(json, "started_at", "");
+        String completedAt = optSafeString(json, "completed_at", "");
 
         int itemCount = json.optInt("item_count", 0);
 
@@ -144,26 +144,64 @@ public class ShoppingHistoryItem {
         if (dateStr == null || dateStr.isEmpty()) {
             return "Recent Visit";
         }
-        try {
-            String cleanDate = dateStr.replace("Z", "+00:00");
-            SimpleDateFormat isoFormat;
-            if (cleanDate.contains(".")) {
-                isoFormat = new SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSSSSS", Locale.US);
-            } else {
-                isoFormat = new SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss", Locale.US);
+        String clean = normalizeIsoFractionalSeconds(dateStr.trim().replace("Z", "+00:00"));
+        String[] patterns = new String[] {
+                "yyyy-MM-dd'T'HH:mm:ss.SSSXXX",
+                "yyyy-MM-dd'T'HH:mm:ssXXX",
+                "yyyy-MM-dd'T'HH:mm:ss.SSS",
+                "yyyy-MM-dd'T'HH:mm:ss"
+        };
+        for (String p : patterns) {
+            try {
+                SimpleDateFormat fmt = new SimpleDateFormat(p, Locale.US);
+                if (!p.endsWith("XXX")) {
+                    fmt.setTimeZone(TimeZone.getTimeZone("UTC"));
+                }
+                Date date = fmt.parse(clean);
+                if (date != null) {
+                    SimpleDateFormat outFormat = new SimpleDateFormat("dd MMM yyyy, hh:mm a", Locale.US);
+                    outFormat.setTimeZone(TimeZone.getTimeZone("Asia/Kolkata"));
+                    return outFormat.format(date);
+                }
+            } catch (Exception ignored) {
             }
-            isoFormat.setTimeZone(TimeZone.getTimeZone("UTC"));
-            Date date = isoFormat.parse(cleanDate);
-            if (date != null) {
-                SimpleDateFormat outFormat = new SimpleDateFormat("dd MMMM yyyy", Locale.getDefault());
-                return outFormat.format(date);
-            }
-        } catch (Exception ignored) {
         }
         return dateStr;
     }
 
+    private static String normalizeIsoFractionalSeconds(String iso) {
+        int tIdx = iso.indexOf('T');
+        int dotIdx = iso.indexOf('.', Math.max(0, tIdx));
+        if (dotIdx < 0) {
+            return iso;
+        }
+        int endFrac = dotIdx + 1;
+        while (endFrac < iso.length() && Character.isDigit(iso.charAt(endFrac))) {
+            endFrac++;
+        }
+        String frac = iso.substring(dotIdx + 1, endFrac);
+        String millis = (frac + "000").substring(0, 3);
+        return iso.substring(0, dotIdx + 1) + millis + iso.substring(endFrac);
+    }
+
+    private static String optSafeString(JSONObject json, String key, String fallback) {
+        if (json == null || json.isNull(key)) {
+            return fallback;
+        }
+        String value = json.optString(key, fallback);
+        return (value == null || "null".equalsIgnoreCase(value.trim())) ? fallback : value;
+    }
+
+    public boolean isCompletedOrPaid() {
+        return "COMPLETED".equalsIgnoreCase(status)
+                || "PAID".equalsIgnoreCase(status)
+                || "PAID".equalsIgnoreCase(paymentStatus);
+    }
+
     public String getSummaryText() {
+        if ("NO_PURCHASE".equalsIgnoreCase(paymentStatus) && itemCount == 0) {
+            return "No purchase • Session #" + sessionId;
+        }
         String itemUnit = itemCount == 1 ? "1 item" : itemCount + " items";
         return itemUnit + " purchased • Session #" + sessionId;
     }

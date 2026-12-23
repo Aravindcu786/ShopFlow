@@ -14,12 +14,13 @@ import android.util.Patterns;
 import android.widget.TextView;
 import android.widget.Toast;
 
-import androidx.appcompat.app.AppCompatActivity;
+import androidx.appcompat.app.AlertDialog;
 import androidx.core.content.ContextCompat;
 
 import com.google.android.material.button.MaterialButton;
 import com.google.android.material.textfield.TextInputEditText;
 import com.google.android.material.textfield.TextInputLayout;
+import com.shopflow.app.network.ApiClient;
 
 import okhttp3.Call;
 import okhttp3.Callback;
@@ -35,8 +36,7 @@ import java.io.IOException;
 
 public class LoginActivity extends BaseActivity {
 
-    private static final String BASE_URL = BuildConfig.BASE_URL;
-    private final OkHttpClient client = new OkHttpClient();
+    private final OkHttpClient client = ApiClient.getInstance().getHttpClient();
 
     private TextInputLayout tilEmail, tilPassword;
     private TextInputEditText etEmail, etPassword;
@@ -140,7 +140,7 @@ public class LoginActivity extends BaseActivity {
             );
 
             Request request = new Request.Builder()
-                    .url(BASE_URL + "/api/auth/login")
+                    .url(ApiClient.getInstance().getBaseUrl() + "/api/auth/login")
                     .post(body)
                     .addHeader("Content-Type", "application/json")
                     .build();
@@ -151,71 +151,78 @@ public class LoginActivity extends BaseActivity {
 
                 @Override
                 public void onFailure(Call call, IOException e) {
+                    if (call.isCanceled()) return;
                     android.util.Log.e("LoginActivity", "Connection failure", e);
                     runOnUiThread(() -> {
+                        if (isFinishing() || isDestroyed()) return;
                         btnLogin.setEnabled(true);
 
-                        Toast.makeText(
-                                LoginActivity.this,
-                                "Unable to connect to server",
-                                Toast.LENGTH_LONG
-                        ).show();
+                        new AlertDialog.Builder(LoginActivity.this)
+                                .setTitle("Server Unreachable")
+                                .setMessage("Unable to connect to server at:\n" + ApiClient.getInstance().getBaseUrl())
+                                .setPositiveButton("Configure Server", (d, w) ->
+                                        ServerUrlDialogHelper.show(LoginActivity.this, null))
+                                .setNegativeButton("Close", null)
+                                .show();
                     });
                 }
 
                 @Override
                 public void onResponse(Call call, Response response) throws IOException {
+                    try (Response res = response) {
+                        if (call.isCanceled()) return;
+                        String responseBody = res.body() != null
+                                ? res.body().string()
+                                : "";
 
-                    String responseBody = response.body() != null
-                            ? response.body().string()
-                            : "";
+                        runOnUiThread(() -> {
+                            if (isFinishing() || isDestroyed()) return;
+                            try {
+                                JSONObject result = new JSONObject(responseBody);
 
-                    runOnUiThread(() -> {
-                        try {
-                            JSONObject result = new JSONObject(responseBody);
+                                boolean success =
+                                        res.isSuccessful() && result.optBoolean("success", false);
 
-                            boolean success =
-                                    result.optBoolean("success", false);
+                                if (success) {
 
-                            if (success) {
+                                    String customerId =
+                                            result.isNull("customer_id") ? "" : result.optString("customer_id", "");
 
-                                String customerId =
-                                        result.optString("customer_id", "");
+                                    String firstName =
+                                            result.isNull("first_name") ? "" : result.optString("first_name", "");
 
-                                String firstName =
-                                        result.optString("first_name", "");
+                                    String lastName =
+                                            result.isNull("last_name") ? "" : result.optString("last_name", "");
 
-                                String lastName =
-                                        result.optString("last_name", "");
+                                    checkFaceEnrollment(customerId, firstName, lastName, email);
 
-                                checkFaceEnrollment(customerId, firstName, lastName, email);
+                                } else {
+                                    btnLogin.setEnabled(true);
 
-                            } else {
+                                    String message =
+                                            result.optString(
+                                                    "message",
+                                                    "Invalid email or password"
+                                            );
+
+                                    Toast.makeText(
+                                            LoginActivity.this,
+                                            message,
+                                            Toast.LENGTH_LONG
+                                    ).show();
+                                }
+
+                            } catch (Exception e) {
                                 btnLogin.setEnabled(true);
-
-                                String message =
-                                        result.optString(
-                                                "message",
-                                                "Invalid email or password"
-                                        );
 
                                 Toast.makeText(
                                         LoginActivity.this,
-                                        message,
+                                        "Invalid server response",
                                         Toast.LENGTH_LONG
                                 ).show();
                             }
-
-                        } catch (Exception e) {
-                            btnLogin.setEnabled(true);
-
-                            Toast.makeText(
-                                    LoginActivity.this,
-                                    "Invalid server response",
-                                    Toast.LENGTH_LONG
-                                ).show();
-                        }
-                    });
+                        });
+                    }
                 }
             });
 
@@ -242,15 +249,17 @@ public class LoginActivity extends BaseActivity {
             String email
     ) {
         Request request = new Request.Builder()
-                .url(BASE_URL + "/api/face/status/" + customerId)
+                .url(ApiClient.getInstance().getBaseUrl() + "/api/face/status/" + android.net.Uri.encode(customerId))
                 .get()
                 .build();
 
         client.newCall(request).enqueue(new Callback() {
             @Override
             public void onFailure(Call call, IOException e) {
+                if (call.isCanceled()) return;
                 android.util.Log.e("LoginActivity", "Face status check failure", e);
                 runOnUiThread(() -> {
+                    if (isFinishing() || isDestroyed()) return;
                     btnLogin.setEnabled(true);
                     Toast.makeText(
                             LoginActivity.this,
@@ -262,32 +271,44 @@ public class LoginActivity extends BaseActivity {
 
             @Override
             public void onResponse(Call call, Response response) throws IOException {
-                String responseBody = response.body() != null
-                        ? response.body().string()
-                        : "";
+                try (Response res = response) {
+                    if (call.isCanceled()) return;
+                    String responseBody = res.body() != null
+                            ? res.body().string()
+                            : "";
 
-                runOnUiThread(() -> {
-                    btnLogin.setEnabled(true);
+                    runOnUiThread(() -> {
+                        if (isFinishing() || isDestroyed()) return;
+                        btnLogin.setEnabled(true);
 
-                    try {
-                        JSONObject result = new JSONObject(responseBody);
-                        boolean faceEnrolled = result.optBoolean("face_enrolled", false);
+                        try {
+                            if (!res.isSuccessful()) {
+                                Toast.makeText(
+                                        LoginActivity.this,
+                                        "Unable to verify face enrollment status",
+                                        Toast.LENGTH_LONG
+                                ).show();
+                                return;
+                            }
+                            JSONObject result = new JSONObject(responseBody);
+                            boolean faceEnrolled = result.optBoolean("face_enrolled", false);
 
-                        if (faceEnrolled) {
-                            openHome(customerId, email, firstName, lastName);
-                        } else {
-                            openFaceEnrollment(customerId, email, firstName, lastName);
+                            if (faceEnrolled) {
+                                openHome(customerId, email, firstName, lastName);
+                            } else {
+                                openFaceEnrollment(customerId, email, firstName, lastName);
+                            }
+
+                        } catch (Exception e) {
+                            android.util.Log.e("LoginActivity", "Error parsing face status", e);
+                            Toast.makeText(
+                                    LoginActivity.this,
+                                    "Invalid server response for face status",
+                                    Toast.LENGTH_LONG
+                            ).show();
                         }
-
-                    } catch (Exception e) {
-                        android.util.Log.e("LoginActivity", "Error parsing face status", e);
-                        Toast.makeText(
-                                LoginActivity.this,
-                                "Invalid server response for face status",
-                                Toast.LENGTH_LONG
-                        ).show();
-                    }
-                });
+                    });
+                }
             }
         });
     }

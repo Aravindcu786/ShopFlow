@@ -215,6 +215,25 @@ class EntryFaceManager:
             for tid in stale:
                 del self._profiles[tid]
 
+    def release_customer(self, customer_id: str) -> int:
+        """Reset resolved track profiles for a customer so a new visit can start."""
+        if not customer_id:
+            return 0
+        removed = 0
+        with self._lock:
+            to_remove = [
+                tid for tid, p in self._profiles.items()
+                if p.customer_id == customer_id or p._pending_cid == customer_id
+            ]
+            for tid in to_remove:
+                del self._profiles[tid]
+                removed += 1
+        if self.reid_engine and hasattr(self.reid_engine, "release_customer"):
+            self.reid_engine.release_customer(customer_id)
+        if removed:
+            logger.info(f"[ENTRY FACE] Released {removed} track profile(s) for {customer_id}")
+        return removed
+
     def _worker_loop(self):
         """Background worker thread processing face evaluation queue."""
         while self._running:
@@ -242,12 +261,22 @@ class EntryFaceManager:
 
     def _evaluate_face_job(self, track_id: int, frame: np.ndarray, crop: np.ndarray, bbox: tuple):
         """Evaluate face quality, extract embedding, and match against customer database."""
+        from services.latency_profiler import get_latency_profiler
+        _t0_ns = time.perf_counter_ns()
+        try:
+            self._evaluate_face_job_impl(track_id, frame, crop, bbox)
+        finally:
+            get_latency_profiler().record_stage("face_id", time.perf_counter_ns() - _t0_ns)
+
+    def _evaluate_face_job_impl(self, track_id: int, frame: np.ndarray, crop: np.ndarray, bbox: tuple):
+        """Internal face evaluation implementation."""
         with self._lock:
             prof = self._profiles.get(track_id)
             if not prof or prof.is_resolved:
                 return
 
         from services.face_service import get_face_app, validate_face_quality_crop, extract_face_embedding_from_crop
+        _face_id_t0 = time.perf_counter()
         app = get_face_app()
         faces = app.get(frame)
 
@@ -289,9 +318,17 @@ class EntryFaceManager:
             return
 
         match = identify_customer_by_face_embedding(embedding)
+        _face_id_ms = (time.perf_counter() - _face_id_t0) * 1000.0
         sim = match["similarity"] if match else 0.0
         cid = match["customer_id"] if match else None
         name = match.get("name") if match else ""
+        try:
+            from benchmark_logger import get_benchmark_logger
+            get_benchmark_logger().log_stage(
+                "face_id_ms", _face_id_ms, camera="cam1", shopper_id=str(cid or "")
+            )
+        except Exception:
+            pass
 
         with self._lock:
             if cid and sim >= self.medium_threshold:
@@ -326,7 +363,9 @@ class EntryFaceManager:
                             from services.session_service import get_or_create_active_session
                             from database.connection import app_context_guard
                             with app_context_guard():
-                                sess_res = get_or_create_active_session(cid, camera1_track_id=track_id)
+                                sess_res = get_or_create_active_session(
+                                    cid, camera1_track_id=track_id, state_mgr=self.state_mgr
+                                )
                                 sess = sess_res.get("session")
                                 if sess:
                                     self.state_mgr.register_session(cid, sess.session_id, camera1_track_id=track_id)
@@ -338,7 +377,6 @@ class EntryFaceManager:
                             body_feat = self.reid_engine.extract_embedding(crop)
                             if body_feat is not None:
                                 self.reid_engine.register_gallery_feature(cid, body_feat, crop)
-                            self.reid_engine.track_to_cid[track_id] = cid
                         except Exception as reid_exc:
                             logger.warning(f"Failed to register body ReID for {cid}: {reid_exc}")
                 else:

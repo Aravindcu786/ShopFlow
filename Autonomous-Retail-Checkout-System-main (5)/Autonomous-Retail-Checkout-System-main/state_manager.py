@@ -100,10 +100,23 @@ class GlobalStateManager:
     def link_cam2_track(self, cam2_track_id: int, customer_id: str, session_id: str):
         """Associate a Camera 2 track with a customer and session."""
         with self._lock:
+            changed = (
+                self._cam2_track_to_customer.get(cam2_track_id) != customer_id
+                or self._cam2_track_to_session.get(cam2_track_id) != session_id
+            )
             self._cam2_track_to_customer[cam2_track_id] = customer_id
             self._cam2_track_to_session[cam2_track_id] = session_id
             self._track_last_seen[cam2_track_id] = time.monotonic()
-            logger.info(f"[STATE] CAM2 TRACK {cam2_track_id} linked to {customer_id} / {session_id}")
+            if changed:
+                logger.info(f"[STATE] CAM2 TRACK {cam2_track_id} linked to {customer_id} / {session_id}")
+
+    def unlink_cam2_track(self, cam2_track_id: int):
+        """Remove a stale Camera 2 track association and its pose state."""
+        with self._lock:
+            self._cam2_track_to_customer.pop(cam2_track_id, None)
+            self._cam2_track_to_session.pop(cam2_track_id, None)
+            self._pose_states.pop(cam2_track_id, None)
+            self.track_to_customer.pop(cam2_track_id, None)
 
     def get_customer_for_cam2_track(self, cam2_track_id: int) -> Optional[str]:
         """Return customer_id for a Camera 2 track."""
@@ -199,6 +212,23 @@ class GlobalStateManager:
             if session_id:
                 logger.info(f"[STATE] Session {session_id} removed for customer {customer_id}")
 
+    def evaluate_exit_cart_guard(
+        self, customer_id: str, item_count: int, total: float
+    ) -> Dict[str, Any]:
+        """Enforce empty-cart exit clearance vs non-empty payment-pending hold."""
+        if item_count <= 0 or total <= 0.0:
+            self.remove_session(customer_id)
+            return {
+                "exit_allowed": True,
+                "requires_payment": False,
+                "reason": "empty_cart_no_purchase",
+            }
+        return {
+            "exit_allowed": False,
+            "requires_payment": True,
+            "reason": "payment_required",
+        }
+
     def update_last_seen(self, customer_id: str = None, track_id: int = None):
         """Update last-seen timestamp for a customer or track."""
         now = time.monotonic()
@@ -229,8 +259,33 @@ class GlobalStateManager:
                 st["last_taken_product"] = product
                 st["last_taken_time"] = now
                 st["phase"] = "TAKEN"
-                st["interaction_status"] = f"TAKEN: {product.get('name', 'Product')} (${product.get('price', '0.00')})"
+                price_clean = str(product.get("price", "0.00")).lstrip("$₹").strip()
+                st["interaction_status"] = f"TAKEN: {product.get('name', 'Product')} (₹{price_clean})"
                 st["is_taken_recent"] = True
+
+    def record_weight_confirmed_putback(self, customer_id: str, product: Dict[str, Any], cam2_track_id: Optional[int] = None):
+        """Clear recent taken state when weight sensor + pose fusion confirms a put-back."""
+        with self._lock:
+            if (
+                hasattr(self, "_last_confirmed_taken")
+                and self._last_confirmed_taken
+                and self._last_confirmed_taken.get("customer_id") == customer_id
+            ):
+                self._last_confirmed_taken = None
+
+            matched_tid = cam2_track_id
+            if matched_tid is None:
+                for tid, cid in self._cam2_track_to_customer.items():
+                    if cid == customer_id:
+                        matched_tid = tid
+                        break
+            if matched_tid is not None and matched_tid in self._pose_states:
+                st = self._pose_states[matched_tid]
+                st["last_taken_product"] = None
+                st["last_taken_time"] = 0.0
+                st["is_taken_recent"] = False
+                st["phase"] = "PUT_BACK"
+                st["interaction_status"] = f"PUT BACK: {product.get('name', 'Product')}"
 
     def get_last_confirmed_taken(self) -> Optional[Dict[str, Any]]:
         """Return the most recent weight-confirmed taken item event if within 3.5 seconds."""

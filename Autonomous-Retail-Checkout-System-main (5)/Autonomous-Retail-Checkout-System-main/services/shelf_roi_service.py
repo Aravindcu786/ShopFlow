@@ -1,7 +1,9 @@
 """Shelf interaction ROI geometry helpers."""
 
 import logging
-from typing import Tuple, Optional
+import threading
+import time
+from typing import Tuple, Optional, Dict
 
 import config
 
@@ -100,10 +102,12 @@ def get_shelf_zones() -> list:
 
     meta = {
         "product_id": "PRODUCT_001",
-        "name": "Apple (Fuji)",
-        "price": "$2.50",
-        "price_val": 2.50,
-        "coco": ["apple", "banana", "bottle", "cup", "sandwich", "bread"],
+        "name": config.PRODUCT_001_NAME,
+        "price": f"{config.CURRENCY_SYMBOL}{config.PRODUCT_001_PRICE:.2f}",
+        "price_val": config.PRODUCT_001_PRICE,
+        "unit_weight_g": config.PRODUCT_001_UNIT_WEIGHT_G,
+        "weight_tolerance_g": config.PRODUCT_001_WEIGHT_TOLERANCE_G,
+        "coco": ["bottle"],
     }
 
     try:
@@ -115,8 +119,12 @@ def get_shelf_zones() -> list:
                 p = Product.query.filter_by(active=True).first()
             if p:
                 meta["name"] = p.name
-                meta["price"] = f"${float(p.price):.2f}"
+                meta["price"] = f"{config.CURRENCY_SYMBOL}{float(p.price):.2f}"
                 meta["price_val"] = float(p.price)
+                meta["unit_weight_g"] = float(p.unit_weight_g)
+                meta["weight_tolerance_g"] = float(
+                    getattr(p, "weight_tolerance_g", None) or config.PRODUCT_001_WEIGHT_TOLERANCE_G
+                )
                 meta["product_id"] = p.product_id
     except Exception:
         pass
@@ -130,14 +138,86 @@ def get_shelf_zones() -> list:
         "name": meta["name"],
         "price": meta["price"],
         "price_val": meta["price_val"],
+        "unit_weight_g": meta["unit_weight_g"],
+        "weight_tolerance_g": meta["weight_tolerance_g"],
         "coco": meta["coco"],
     }]
 
 
 def is_person_in_exit_roi(bbox: Tuple[int, int, int, int],
-                           threshold: float = 0.30) -> bool:
-    """Check if a person's bounding box overlaps sufficiently with exit ROI."""
-    roi = get_exit_roi()
-    overlap = calculate_person_roi_overlap(bbox, roi)
-    return overlap >= threshold
+                           threshold: Optional[float] = None) -> bool:
+    """Check if a person's bounding-box center is inside the Exit ROI."""
+    del threshold  # Kept for signature backward compatibility
+    x1, y1, x2, y2 = bbox
+    cx = (x1 + x2) / 2.0
+    cy = (y1 + y2) / 2.0
+    rx1, ry1, rx2, ry2 = get_exit_roi()
+    return (rx1 <= cx <= rx2) and (ry1 <= cy <= ry2)
+
+
+class ExitDwellTracker:
+    """Tracks continuous dwell duration inside EXIT_ROI per person track."""
+
+    def __init__(self, grace_seconds: float = 0.35):
+        self.grace_seconds = grace_seconds
+        self._state: Dict[str, Dict[str, float]] = {}
+        self._lock = threading.Lock()
+
+    def check_dwell(
+        self,
+        track_key: str,
+        bbox: Tuple[int, int, int, int],
+        now: Optional[float] = None,
+        dwell_seconds: Optional[float] = None,
+    ) -> Tuple[bool, float]:
+        """Update dwell state for a track and return (dwell_met, elapsed_seconds)."""
+        ts = time.monotonic() if now is None else now
+        required = float(
+            config.EXIT_ROI_DWELL_SECONDS if dwell_seconds is None else dwell_seconds
+        )
+        in_roi = is_person_in_exit_roi(bbox)
+
+        with self._lock:
+            # Prune stale tracks older than 10 seconds
+            stale = [k for k, v in self._state.items() if (ts - v["last_seen"]) > 10.0]
+            for k in stale:
+                self._state.pop(k, None)
+
+            entry = self._state.get(track_key)
+            if in_roi:
+                if entry is None:
+                    self._state[track_key] = {"enter_time": ts, "last_seen": ts}
+                    return False, 0.0
+                entry["last_seen"] = ts
+                elapsed = max(0.0, ts - entry["enter_time"])
+                return elapsed >= required, elapsed
+
+            if entry is not None and (ts - entry["last_seen"]) > self.grace_seconds:
+                self._state.pop(track_key, None)
+            return False, 0.0
+
+    def reset(self, track_key: Optional[str] = None) -> None:
+        with self._lock:
+            if track_key is None:
+                self._state.clear()
+            else:
+                self._state.pop(track_key, None)
+
+
+_exit_dwell_tracker = ExitDwellTracker()
+
+
+def check_exit_dwell(
+    track_key: str,
+    bbox: Tuple[int, int, int, int],
+    now: Optional[float] = None,
+    dwell_seconds: Optional[float] = None,
+) -> Tuple[bool, float]:
+    """Check whether a person has dwelled inside EXIT_ROI long enough to trigger exit."""
+    return _exit_dwell_tracker.check_dwell(
+        track_key=track_key,
+        bbox=bbox,
+        now=now,
+        dwell_seconds=dwell_seconds,
+    )
 

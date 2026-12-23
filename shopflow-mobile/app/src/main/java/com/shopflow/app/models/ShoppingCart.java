@@ -43,8 +43,8 @@ public class ShoppingCart {
             return empty();
         }
 
-        String sessionId = json.optString("session_id", "");
-        String customerId = json.optString("customer_id", "");
+        String sessionId = optSafeString(json, "session_id", "");
+        String customerId = optSafeString(json, "customer_id", "");
         int itemCount = json.optInt("item_count", 0);
 
         double subtotal = 0.0;
@@ -94,6 +94,14 @@ public class ShoppingCart {
         }
 
         return new ShoppingCart(sessionId, customerId, items, itemCount, subtotal, total, tax, taxRate);
+    }
+
+    private static String optSafeString(JSONObject json, String key, String fallback) {
+        if (json == null || json.isNull(key)) {
+            return fallback;
+        }
+        String value = json.optString(key, fallback);
+        return (value == null || "null".equalsIgnoreCase(value.trim())) ? fallback : value;
     }
 
     public static ShoppingCart empty() {

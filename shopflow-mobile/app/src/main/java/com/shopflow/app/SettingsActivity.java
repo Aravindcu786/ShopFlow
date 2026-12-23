@@ -2,11 +2,16 @@ package com.shopflow.app;
 
 import android.os.Bundle;
 import android.widget.ImageView;
+import android.widget.TextView;
 import android.widget.Toast;
 
 import androidx.appcompat.app.AlertDialog;
 
+import com.shopflow.app.network.ApiClient;
+
 public class SettingsActivity extends BaseActivity {
+
+    private TextView tvServerUrl;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -34,6 +39,11 @@ public class SettingsActivity extends BaseActivity {
         });
 
         // App preferences
+        tvServerUrl = findViewById(R.id.tvSettingsServerUrl);
+        updateServerUrlLabel();
+        findViewById(R.id.itemServerUrl).setOnClickListener(v ->
+                ServerUrlDialogHelper.show(this, this::updateServerUrlLabel));
+
         findViewById(R.id.itemLanguage).setOnClickListener(v -> {
             Toast.makeText(this, "Language: English (US)", Toast.LENGTH_SHORT).show();
         });
@@ -66,5 +76,11 @@ public class SettingsActivity extends BaseActivity {
                     .setPositiveButton("I agree", null)
                     .show();
         });
+    }
+
+    private void updateServerUrlLabel() {
+        if (tvServerUrl != null) {
+            tvServerUrl.setText(ApiClient.getInstance().getBaseUrl());
+        }
     }
 }

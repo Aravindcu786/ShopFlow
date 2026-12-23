@@ -138,7 +138,7 @@
                                 android:layout_height="wrap_content"
                                 android:layout_gravity="center"
                                 android:fontFamily="sans-serif-black"
-                                android:text="JD"
+                                android:text="SF"
                                 android:textColor="@color/primary"
                                 android:textSize="20sp" />
                         </FrameLayout>
@@ -156,7 +156,7 @@
                                 android:layout_width="wrap_content"
                                 android:layout_height="wrap_content"
                                 android:fontFamily="sans-serif-black"
-                                android:text="Hi, John 👋"
+                                android:text="Hi, Shopper"
                                 android:textColor="@color/text_primary"
                                 android:textSize="20sp" />
 
@@ -177,7 +177,7 @@
                                 android:background="@drawable/bg_customer_chip"
                                 android:paddingHorizontal="10dp"
                                 android:paddingVertical="3dp"
-                                android:text="Customer ID: CUST001"
+                                android:text="Customer ID: --"
                                 android:textColor="@color/primary"
                                 android:textSize="12sp"
                                 android:textStyle="bold" />
@@ -239,7 +239,7 @@
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
                             android:orientation="vertical"
-                            android:visibility="visible">
+                            android:visibility="gone">
 
                             <!-- Status Header with green indicator -->
                             <LinearLayout
@@ -341,7 +341,7 @@
                             android:gravity="center"
                             android:orientation="vertical"
                             android:paddingVertical="8dp"
-                            android:visibility="gone">
+                            android:visibility="visible">
 
                             <ImageView
                                 android:layout_width="48dp"
@@ -386,6 +386,7 @@
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="16dp"
+                    android:visibility="gone"
                     app:cardBackgroundColor="@color/card_bg"
                     app:cardCornerRadius="20dp"
                     app:cardElevation="2dp"
@@ -404,7 +405,7 @@
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
                             android:orientation="vertical"
-                            android:visibility="visible">
+                            android:visibility="gone">
 
                             <LinearLayout
                                 android:layout_width="match_parent"
@@ -701,7 +702,7 @@
                                 android:background="@drawable/bg_customer_chip"
                                 android:paddingHorizontal="10dp"
                                 android:paddingVertical="3dp"
-                                android:text="5 items"
+                                android:text="0 items"
                                 android:textColor="@color/primary"
                                 android:textSize="12sp"
                                 android:textStyle="bold" />
@@ -714,7 +715,7 @@
                             android:layout_height="wrap_content"
                             android:layout_marginTop="14dp"
                             android:orientation="vertical"
-                            android:visibility="visible">
+                            android:visibility="gone">
 
                             <!-- Dynamic items container -->
                             <LinearLayout
@@ -787,7 +788,7 @@
                             android:gravity="center"
                             android:orientation="vertical"
                             android:paddingVertical="16dp"
-                            android:visibility="gone">
+                            android:visibility="visible">
 
                             <ImageView
                                 android:layout_width="40dp"

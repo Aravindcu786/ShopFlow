@@ -10,7 +10,7 @@ _logger = logging.getLogger(__name__)
 @customer_api.route("/api/customers/register", methods=["POST"])
 def register():
     """Register a new customer account."""
-    data = request.get_json()
+    data = request.get_json(silent=True)
 
     if not data:
         return jsonify({

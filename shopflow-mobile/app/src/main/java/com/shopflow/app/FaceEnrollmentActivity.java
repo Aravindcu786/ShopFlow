@@ -30,6 +30,7 @@ import androidx.core.view.WindowInsetsCompat;
 import androidx.core.view.WindowInsetsControllerCompat;
 
 import com.google.common.util.concurrent.ListenableFuture;
+import com.shopflow.app.network.ApiClient;
 
 import okhttp3.Call;
 import okhttp3.Callback;
@@ -66,7 +67,6 @@ import java.util.concurrent.Executors;
  */
 public class FaceEnrollmentActivity extends BaseActivity {
 
-    private static final String BASE_URL = BuildConfig.BASE_URL;
     private static final int REQUIRED_STABLE_FRAMES = 5;
 
     private PreviewView viewCameraPreview;
@@ -104,7 +104,7 @@ public class FaceEnrollmentActivity extends BaseActivity {
     private FaceFrameAnalyzer analyzer;
     private ImageCapture imageCapture;
     private ExecutorService cameraExecutor;
-    private final OkHttpClient httpClient = new OkHttpClient();
+    private final OkHttpClient httpClient = ApiClient.getInstance().getHttpClient();
 
     private final ActivityResultLauncher<String> cameraPermissionLauncher =
             registerForActivityResult(new ActivityResultContracts.RequestPermission(), isGranted -> {
@@ -150,7 +150,8 @@ public class FaceEnrollmentActivity extends BaseActivity {
         if (passedId != null && !passedId.isEmpty()) {
             customerId = passedId;
         }
-        userEmail = getIntent().getStringExtra("USER_EMAIL");
+        String passedEmail = getIntent().getStringExtra("USER_EMAIL");
+        userEmail = passedEmail != null ? passedEmail : "";
 
         frontFile = new File(getCacheDir(), "front.jpg");
         leftFile = new File(getCacheDir(), "left.jpg");
@@ -166,7 +167,9 @@ public class FaceEnrollmentActivity extends BaseActivity {
 
     @Override
     protected void onDestroy() {
-        super.onDestroy();
+        if (httpClient != null) {
+            ApiClient.getInstance().cancelCallsWithTag("face-enroll");
+        }
         if (laserAnimator != null) {
             laserAnimator.cancel();
         }
@@ -174,6 +177,7 @@ public class FaceEnrollmentActivity extends BaseActivity {
             cameraExecutor.shutdown();
         }
         cleanupTempFiles();
+        super.onDestroy();
     }
 
     private void initViews() {
@@ -250,6 +254,7 @@ public class FaceEnrollmentActivity extends BaseActivity {
                 .setNegativeButton("Log Out", (dialog, which) -> {
                     dialog.dismiss();
                     cleanupTempFiles();
+                    new SessionManager(FaceEnrollmentActivity.this).clearSession();
                     Intent intent = new Intent(FaceEnrollmentActivity.this, LoginActivity.class);
                     intent.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK);
                     startActivity(intent);
@@ -561,6 +566,8 @@ public class FaceEnrollmentActivity extends BaseActivity {
     private void sendEnrollmentToBackend() {
         if (!isNetworkAvailable()) {
             showNoInternetOverlay();
+            Toast.makeText(this, "No internet connection. Please reconnect and try again.", Toast.LENGTH_LONG).show();
+            resetEnrollment();
             return;
         }
 
@@ -598,15 +605,18 @@ public class FaceEnrollmentActivity extends BaseActivity {
                     .build();
 
             Request request = new Request.Builder()
-                    .url(BASE_URL + "/api/face/enroll")
+                    .url(ApiClient.getInstance().getBaseUrl() + "/api/face/enroll")
                     .post(requestBody)
+                    .tag("face-enroll")
                     .build();
 
             httpClient.newCall(request).enqueue(new Callback() {
                 @Override
                 public void onFailure(Call call, IOException e) {
+                    if (call.isCanceled()) return;
                     android.util.Log.e("FaceEnrollment", "Failed to upload enrollment images", e);
                     runOnUiThread(() -> {
+                        if (isFinishing() || isDestroyed()) return;
                         isSubmitting = false;
                         progressBarEnrollment.setVisibility(View.GONE);
                         Toast.makeText(
@@ -620,54 +630,58 @@ public class FaceEnrollmentActivity extends BaseActivity {
 
                 @Override
                 public void onResponse(Call call, Response response) throws IOException {
-                    String responseBody = response.body() != null ? response.body().string() : "";
+                    try (Response res = response) {
+                        if (call.isCanceled()) return;
+                        String responseBody = res.body() != null ? res.body().string() : "";
 
-                    runOnUiThread(() -> {
-                        isSubmitting = false;
-                        progressBarEnrollment.setVisibility(View.GONE);
+                        runOnUiThread(() -> {
+                            if (isFinishing() || isDestroyed()) return;
+                            isSubmitting = false;
+                            progressBarEnrollment.setVisibility(View.GONE);
 
-                        try {
-                            JSONObject result = new JSONObject(responseBody);
-                            boolean success = result.optBoolean("success", false);
-                            boolean faceEnrolled = result.optBoolean("face_enrolled", false);
+                            try {
+                                JSONObject result = new JSONObject(responseBody);
+                                boolean success = res.isSuccessful() && result.optBoolean("success", false);
+                                boolean faceEnrolled = result.optBoolean("face_enrolled", false);
 
-                            if (success && faceEnrolled) {
-                                cleanupTempFiles();
+                                if (success && faceEnrolled) {
+                                    cleanupTempFiles();
 
-                                new SessionManager(FaceEnrollmentActivity.this).setFaceEnrolled(true);
+                                    new SessionManager(FaceEnrollmentActivity.this).setFaceEnrolled(true);
 
+                                    Toast.makeText(
+                                            FaceEnrollmentActivity.this,
+                                            "Face registration successful!",
+                                            Toast.LENGTH_LONG
+                                    ).show();
+
+                                    Intent intent = new Intent(FaceEnrollmentActivity.this, MainActivity.class);
+                                    intent.putExtra("CUSTOMER_ID", customerId);
+                                    intent.putExtra("USER_EMAIL", userEmail);
+                                    startActivity(intent);
+                                    finish();
+
+                                } else {
+                                    String msg = result.optString("message", "Server face validation failed");
+                                    Toast.makeText(
+                                            FaceEnrollmentActivity.this,
+                                            msg,
+                                            Toast.LENGTH_LONG
+                                    ).show();
+                                    resetEnrollment();
+                                }
+
+                            } catch (Exception e) {
+                                android.util.Log.e("FaceEnrollment", "Error parsing server response", e);
                                 Toast.makeText(
                                         FaceEnrollmentActivity.this,
-                                        "Face registration successful!",
-                                        Toast.LENGTH_LONG
-                                ).show();
-
-                                Intent intent = new Intent(FaceEnrollmentActivity.this, MainActivity.class);
-                                intent.putExtra("CUSTOMER_ID", customerId);
-                                intent.putExtra("USER_EMAIL", userEmail);
-                                startActivity(intent);
-                                finish();
-
-                            } else {
-                                String msg = result.optString("message", "Server face validation failed");
-                                Toast.makeText(
-                                        FaceEnrollmentActivity.this,
-                                        msg,
-                                        Toast.LENGTH_LONG
+                                        "Server response error",
+                                        Toast.LENGTH_SHORT
                                 ).show();
                                 resetEnrollment();
                             }
-
-                        } catch (Exception e) {
-                            android.util.Log.e("FaceEnrollment", "Error parsing server response", e);
-                            Toast.makeText(
-                                    FaceEnrollmentActivity.this,
-                                    "Server response error",
-                                    Toast.LENGTH_SHORT
-                            ).show();
-                            resetEnrollment();
-                        }
-                    });
+                        });
+                    }
                 }
             });
 

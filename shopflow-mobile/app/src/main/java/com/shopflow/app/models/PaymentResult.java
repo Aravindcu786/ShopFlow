@@ -27,10 +27,12 @@ public class PaymentResult {
         }
 
         boolean success = json.optBoolean("success", false);
-        String sessionId = json.optString("session_id", "");
-        String paymentStatus = json.optString("payment_status", "");
+        String sessionId = json.isNull("session_id") ? "" : json.optString("session_id", "");
+        String paymentStatus = json.isNull("payment_status") ? "" : json.optString("payment_status", "");
         boolean exitAllowed = json.optBoolean("exit_allowed", false);
-        String message = json.optString("message", success ? "Payment successful" : "Payment failed");
+        String message = json.isNull("message")
+                ? (success ? "Payment successful" : "Payment failed")
+                : json.optString("message", success ? "Payment successful" : "Payment failed");
 
         return new PaymentResult(success, sessionId, paymentStatus, exitAllowed, message);
     }

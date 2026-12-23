@@ -40,16 +40,32 @@ STATUS_INTERACTING = "INTERACTING"
 STATUS_TAKEN = "TAKEN"
 STATUS_LEAVING = "LEAVING"
 
-# Default retail store shelf products mapped to zones and COCO classes (Single Shelf Matrix Zone)
+# Default retail store shelf products mapped to zones and COCO/custom labels (Single Shelf Matrix Zone)
 DEFAULT_SHELF_PRODUCTS = [
     {
         "zone_idx": 0,
         "product_id": "PRODUCT_001",
-        "name": "Apple (Fuji)",
-        "price": "2.50",
-        "coco": ["apple", "banana", "bottle", "cup", "sandwich", "bread"],
+        "name": config.PRODUCT_001_NAME,
+        "price": f"{config.PRODUCT_001_PRICE:.2f}",
+        "coco": ["bottle"],
+    },
+    {
+        "zone_idx": 0,
+        "product_id": "PRODUCT_005",
+        "name": config.PRODUCT_005_NAME,
+        "price": f"{config.PRODUCT_005_PRICE:.2f}",
+        "coco": list(getattr(config, "DRINK_DETECT_LABELS", (
+            "2pro240ml", "welch355ml", "apple250ml", "bongbong340ml", "coca350ml",
+            "geto240ml", "orange250ml", "pine250ml", "sprite335ml",
+            "coca", "sprite", "welch", "pepsi", "soda", "can", "cup",
+        ))),
     },
 ]
+
+
+def _format_price(price_val: Any) -> str:
+    clean = str(price_val or "0.00").lstrip("$₹").strip()
+    return f"{config.CURRENCY_SYMBOL}{clean}"
 
 
 class PoseInteractionState:
@@ -65,6 +81,8 @@ class PoseInteractionState:
         self.keypoints: Optional[np.ndarray] = None
         self.left_wrist: Optional[Tuple[float, float]] = None
         self.right_wrist: Optional[Tuple[float, float]] = None
+        self.left_wrist_conf: float = 0.0
+        self.right_wrist_conf: float = 0.0
         self.left_elbow: Optional[Tuple[float, float]] = None
         self.right_elbow: Optional[Tuple[float, float]] = None
         self.left_shoulder: Optional[Tuple[float, float]] = None
@@ -154,19 +172,45 @@ class PoseInteractionManager:
     def get_shelf_product_for_position(self, wx: float, wy: float,
                                          detected_objects: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
         """Resolve product from detected object near wrist OR single shelf zone matrix."""
-        # 1. Match against any detected object within 120px of wrist
+        def _match_obj_to_product(obj: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+            pid = obj.get("product_id")
+            if pid:
+                for prod in DEFAULT_SHELF_PRODUCTS:
+                    if prod["product_id"] == pid:
+                        return dict(prod)
+            label = str(obj.get("label", "")).lower()
+            raw_label = str(obj.get("raw_label", "")).lower()
+            combined = f"{label} {raw_label}"
+            for prod in DEFAULT_SHELF_PRODUCTS:
+                if any(c in combined for c in prod["coco"]):
+                    return dict(prod)
+            return None
+
+        # 1. Match closest detected object within 150px of wrist
         if detected_objects:
+            nearby = []
+            roi_candidates = []
+            rx1, ry1, rx2, ry2 = config.SHELF_ROI
             for obj in detected_objects:
+                matched_prod = _match_obj_to_product(obj)
+                if not matched_prod:
+                    continue
                 bx1, by1, bx2, by2 = obj.get("bbox", (0, 0, 0, 0))
                 ocx, ocy = (bx1 + bx2) / 2.0, (by1 + by2) / 2.0
                 dist = ((wx - ocx) ** 2 + (wy - ocy) ** 2) ** 0.5
-                if dist < 120.0:
-                    label = str(obj.get("label", "")).lower()
-                    for prod in DEFAULT_SHELF_PRODUCTS:
-                        if any(c in label for c in prod["coco"]):
-                            return dict(prod)
+                conf = float(obj.get("conf", 0.0) or 0.0)
+                if dist < 150.0:
+                    nearby.append((dist, -conf, matched_prod))
+                elif (rx1 - 20 <= ocx <= rx2 + 20) and (ry1 - 20 <= ocy <= ry2 + 20):
+                    roi_candidates.append((-conf, matched_prod))
+            if nearby:
+                nearby.sort(key=lambda x: (x[0], x[1]))
+                return nearby[0][2]
+            if roi_candidates:
+                roi_candidates.sort(key=lambda x: x[0])
+                return roi_candidates[0][1]
 
-        # 2. Single shelf ROI matrix zone
+        # 2. Single shelf ROI matrix zone default
         return dict(DEFAULT_SHELF_PRODUCTS[0])
 
     def run_pose_inference(self, frame: np.ndarray, bbox: Tuple[int, int, int, int],
@@ -181,8 +225,8 @@ class PoseInteractionManager:
         x1, y1, x2, y2 = bbox
         h, w = frame.shape[:2]
 
-        pad_x = int((x2 - x1) * 0.15)
-        pad_y = int((y2 - y1) * 0.10)
+        pad_x = int((x2 - x1) * 0.25)
+        pad_y = int((y2 - y1) * 0.15)
         cx1 = max(0, x1 - pad_x)
         cy1 = max(0, y1 - pad_y)
         cx2 = min(w, x2 + pad_x)
@@ -193,11 +237,22 @@ class PoseInteractionManager:
             return None, None
 
         try:
+            from benchmark_logger import get_benchmark_logger
+            from services.latency_profiler import get_latency_profiler
+            _pose_extra = {"device": "cpu"} if getattr(config, "FORCE_CPU_ONLY", False) else {}
+            _pose_t0_ns = time.perf_counter_ns()
+            _pose_t0_pc = time.perf_counter()
             results = model(
                 crop,
                 conf=config.POSE_CONF,
                 imgsz=config.POSE_IMGSZ,
                 verbose=False,
+                **_pose_extra,
+            )
+            _pose_elapsed_ns = time.perf_counter_ns() - _pose_t0_ns
+            get_latency_profiler().record_stage("pose", _pose_elapsed_ns)
+            get_benchmark_logger().log_stage(
+                "pose_ms", (time.perf_counter() - _pose_t0_pc) * 1000.0, camera="cam2"
             )
         except Exception as e:
             logger.error(f"[POSE] Inference error for track {cam2_track_id}: {e}")
@@ -236,19 +291,23 @@ class PoseInteractionManager:
             state.last_pose_timestamp = now
             state.keypoints = keypoints
 
-            def _get_kp(idx):
+            def _get_kp_with_conf(idx, min_conf: float = 0.3):
                 if idx < keypoints.shape[0]:
                     kp = keypoints[idx]
-                    if len(kp) >= 3 and kp[2] > 0.3:
-                        return (float(kp[0] + offset_x), float(kp[1] + offset_y))
-                return None
+                    if len(kp) >= 3 and kp[2] > min_conf:
+                        return (float(kp[0] + offset_x), float(kp[1] + offset_y)), float(kp[2])
+                return None, 0.0
+
+            def _get_kp(idx, min_conf: float = 0.3):
+                pt, _ = _get_kp_with_conf(idx, min_conf=min_conf)
+                return pt
 
             state.left_shoulder = _get_kp(KP_LEFT_SHOULDER)
             state.right_shoulder = _get_kp(KP_RIGHT_SHOULDER)
             state.left_elbow = _get_kp(KP_LEFT_ELBOW)
             state.right_elbow = _get_kp(KP_RIGHT_ELBOW)
-            state.left_wrist = _get_kp(KP_LEFT_WRIST)
-            state.right_wrist = _get_kp(KP_RIGHT_WRIST)
+            state.left_wrist, state.left_wrist_conf = _get_kp_with_conf(KP_LEFT_WRIST, min_conf=0.20)
+            state.right_wrist, state.right_wrist_conf = _get_kp_with_conf(KP_RIGHT_WRIST, min_conf=0.20)
 
             # Compute interaction score
             score = self._compute_interaction_score(state, bbox)
@@ -300,7 +359,10 @@ class PoseInteractionManager:
                 # Check if item was recently confirmed taken via weight event
                 if (now - state.last_taken_time) < 3.5 and state.last_taken_product:
                     state.phase = STATUS_TAKEN
-                    state.interaction_status = f"TAKEN: {state.last_taken_product['name']} (${state.last_taken_product['price']})"
+                    state.interaction_status = (
+                        f"TAKEN: {state.last_taken_product['name']} "
+                        f"({_format_price(state.last_taken_product.get('price'))})"
+                    )
 
             else:
                 # Wrist is NOT inside shelf ROI
@@ -313,12 +375,30 @@ class PoseInteractionManager:
                 # Only show TAKEN status if confirmed by weight event within 3.5s
                 if (now - state.last_taken_time) < 3.5 and state.last_taken_product:
                     state.phase = STATUS_TAKEN
-                    state.interaction_status = f"TAKEN: {state.last_taken_product['name']} (${state.last_taken_product['price']})"
+                    state.interaction_status = (
+                        f"TAKEN: {state.last_taken_product['name']} "
+                        f"({_format_price(state.last_taken_product.get('price'))})"
+                    )
                 else:
                     state.phase = STATUS_NOT_IN_SHELF
                     state.interaction_status = self._determine_status(state, score)
 
-            if state.interaction_status in (STATUS_INTERACTING, STATUS_APPROACHING, STATUS_REACHING, STATUS_GRABBING, STATUS_TAKEN):
+            if state.phase in (
+                STATUS_INTERACTING,
+                STATUS_APPROACHING,
+                STATUS_REACHING,
+                STATUS_GRABBING,
+                STATUS_TAKEN,
+            ) or any(
+                s in state.interaction_status
+                for s in (
+                    STATUS_INTERACTING,
+                    STATUS_APPROACHING,
+                    STATUS_REACHING,
+                    STATUS_GRABBING,
+                    STATUS_TAKEN,
+                )
+            ):
                 state.last_interaction_time = time.time()
 
             # Item pickup is strictly determined by Pose Interaction + Weight Change fusion.
@@ -441,8 +521,32 @@ class PoseInteractionManager:
                 matched.last_taken_product = product
                 matched.last_taken_time = now
                 matched.phase = STATUS_TAKEN
-                matched.interaction_status = f"TAKEN: {product.get('name', 'Product')} (${product.get('price', '0.00')})"
+                matched.interaction_status = (
+                    f"TAKEN: {product.get('name', 'Product')} ({_format_price(product.get('price'))})"
+                )
                 logger.info(f"[POSE] Item taken confirmed by weight event for Track {matched.cam2_track_id}: {product.get('name')}")
+
+    def confirm_weight_putback(self, customer_id: Optional[str] = None,
+                               product: Optional[Dict[str, Any]] = None,
+                               cam2_track_id: Optional[int] = None):
+        """Update pose state when a weight increase confirms an item was returned."""
+        if not product:
+            return
+        with self._states_lock:
+            matched = None
+            if cam2_track_id is not None and cam2_track_id in self._states:
+                matched = self._states[cam2_track_id]
+            elif customer_id:
+                for s in self._states.values():
+                    if s.customer_id == customer_id:
+                        matched = s
+                        break
+            if matched:
+                matched.last_taken_product = None
+                matched.last_taken_time = 0.0
+                matched.phase = STATUS_NOT_IN_SHELF
+                matched.interaction_status = f"PUT BACK: {product.get('name', 'Product')}"
+                logger.info(f"[POSE] Put-back confirmed by weight event for Track {matched.cam2_track_id}: {product.get('name')}")
 
     def get_display_info(self, cam2_track_id: int, state_mgr=None) -> Dict[str, Any]:
         """Return rich display-friendly status dictionary for camera overlay."""
@@ -480,13 +584,14 @@ class PoseInteractionManager:
                     "active_wrist": None,
                     "active_product": None,
                     "phase": "TAKEN" if is_taken_recent else "IDLE",
+                    "last_pose_timestamp": 0.0,
                 }
 
             is_taken_recent = (now - state.last_taken_time) < 3.5 and state.last_taken_product is not None
 
             if is_taken_recent:
                 prod = state.last_taken_product
-                interaction_str = f"TAKEN: {prod['name']} (${prod['price']})"
+                interaction_str = f"TAKEN: {prod['name']} ({_format_price(prod.get('price'))})"
             elif state.phase == STATUS_GRABBING and state.active_product:
                 interaction_str = f"GRABBING: {state.active_product['name']}"
             elif state.phase == STATUS_REACHING and state.active_product:
@@ -508,6 +613,8 @@ class PoseInteractionManager:
                 "active_wrist": state.active_wrist if state.wrist_in_shelf else None,
                 "left_wrist": state.left_wrist,
                 "right_wrist": state.right_wrist,
+                "left_wrist_conf": state.left_wrist_conf,
+                "right_wrist_conf": state.right_wrist_conf,
                 "left_elbow": state.left_elbow,
                 "right_elbow": state.right_elbow,
                 "left_shoulder": state.left_shoulder,
@@ -515,6 +622,7 @@ class PoseInteractionManager:
                 "active_product": state.active_product,
                 "phase": state.phase,
                 "keypoints": state.keypoints,
+                "last_pose_timestamp": state.last_pose_timestamp,
             }
 
     def sync_to_state_manager(self, cam2_track_id: int, state_mgr):

@@ -1,7 +1,7 @@
 import psycopg2
 from psycopg2.extras import RealDictCursor
 from flask_sqlalchemy import SQLAlchemy
-from sqlalchemy import text
+from sqlalchemy import inspect, text
 from contextlib import contextmanager
 from flask import has_app_context
 from config import POSTGRES_HOST, POSTGRES_PORT, POSTGRES_USER, POSTGRES_PASSWORD, POSTGRES_DATABASE
@@ -58,5 +58,15 @@ def init_db(app):
             app.logger.warning(f"pgvector extension setup skipped: {exc}")
         try:
             db.create_all()
+            # Ensure new schema columns exist on pre-existing tables (PostgreSQL & SQLite)
+            inspector = inspect(db.engine)
+            if "products" in inspector.get_table_names():
+                cols = {col["name"] for col in inspector.get_columns("products")}
+                if "weight_tolerance_g" not in cols:
+                    db.session.execute(
+                        text("ALTER TABLE products ADD COLUMN weight_tolerance_g FLOAT NOT NULL DEFAULT 20.0")
+                    )
+                    db.session.commit()
         except Exception as exc:
+            db.session.rollback()
             app.logger.warning(f"Database initialization warning: {exc}")

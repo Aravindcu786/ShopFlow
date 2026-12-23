@@ -9,7 +9,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
-from typing import Optional
+from typing import Callable, Optional
 
 from services.smart_shelf_fusion_engine import SmartShelfFusionEngine
 from services.weight_sensor_service import WeightSensorProvider, get_sensor_provider
@@ -26,15 +26,20 @@ class SensorStreamBridge:
         provider: Optional[WeightSensorProvider] = None,
         sensor_id: str = "SHELF_01",
         poll_rate_hz: float = 40.0,
+        recorder=None,
+        on_new_sample_callback: Optional[Callable[[float, float], None]] = None,
     ):
         self.engine = engine
         self.provider = provider or get_sensor_provider()
         self.sensor_id = sensor_id
         self.poll_interval_s: float = 1.0 / max(1.0, poll_rate_hz)
+        self.recorder = recorder
+        self.on_new_sample_callback = on_new_sample_callback
 
         self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._sample_count: int = 0
+        self._last_seq: int = 0
         self._last_log_time: float = time.monotonic()
 
     def start(self) -> None:
@@ -52,11 +57,19 @@ class SensorStreamBridge:
             loop_start = time.monotonic()
 
             try:
+                if self.on_new_sample_callback is not None and hasattr(self.provider, "get_latest_sample"):
+                    raw_g, seq, sample_ts = self.provider.get_latest_sample(self.sensor_id)
+                    if raw_g is not None and seq != self._last_seq:
+                        self._last_seq = seq
+                        self.on_new_sample_callback(float(raw_g), float(sample_ts or time.monotonic()))
+
                 weight_g = self.provider.get_weight(self.sensor_id)
                 if weight_g is not None:
                     now_ts = time.monotonic()
                     # Feed sample directly into the multi-modal fusion engine
                     self.engine.process_weight_sample(weight_g, timestamp=now_ts)
+                    if self.recorder is not None:
+                        self.recorder.record_weight(self.sensor_id, weight_g)
                     self._sample_count += 1
 
                 # Periodically log throughput stats every 10 seconds

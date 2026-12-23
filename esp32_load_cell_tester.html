@@ -34,17 +34,20 @@
   label { display:block; font-weight:600; margin-bottom:8px; }
   input, select { width:100%; padding:11px 12px; border:1px solid var(--line); border-radius:10px; font:inherit; background:white; color:var(--ink); }
   .controls { display:flex; gap:10px; flex-wrap:wrap; }
-  .controls button { flex:1; min-width:130px; }
+  .controls button { flex:1; min-width:120px; }
+  .row { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:12px; margin-bottom:12px; }
+  .codebox { display:flex; gap:10px; align-items:center; justify-content:space-between; background:#101827; color:#dbeafe; border-radius:10px; padding:12px 14px; font:.9rem ui-monospace,SFMono-Regular,Consolas,monospace; margin-top:12px; overflow-wrap:anywhere; }
+  .codebox button { flex:0 0 auto; padding:8px 12px; font-size:.85rem; }
   #log { max-height:160px; overflow:auto; background:#101827; color:#dbeafe; border-radius:10px; padding:12px; font: .82rem ui-monospace,SFMono-Regular,Consolas,monospace; white-space:pre-wrap; overflow-wrap:anywhere; }
   .warning { background:#fff7ed; border:1px solid #fed7aa; padding:12px 14px; border-radius:12px; color:#9a3412; line-height:1.5; font-size:.92rem; }
-  @media (max-width:520px) { .grid { grid-template-columns:1fr 1fr; } .panel { padding:16px; } }
+  @media (max-width:520px) { .grid, .row { grid-template-columns:1fr; } .panel { padding:16px; } }
 </style>
 </head>
 <body>
 <main>
   <div class="header">
     <h1>ESP32 Load Cell Tester</h1>
-    <div class="sub">Live weight dashboard for your ESP32 + HX711 load cell. Reads the text printed by your Arduino sketch over USB serial.</div>
+    <div class="sub">Live weight dashboard for your ESP32 + HX711 load cell. Reads JSON telemetry or text printed by your Arduino sketch over USB serial.</div>
   </div>
 
   <div class="warning">
@@ -54,8 +57,9 @@
   <section class="panel">
     <div class="top">
       <div class="status"><span id="dot" class="dot"></span><span id="status">Not connected</span></div>
-      <div class="controls" style="flex:0 1 310px">
+      <div class="controls" style="flex:0 1 430px">
         <button id="connect" class="primary">Connect ESP32</button>
+        <button id="tare" class="secondary" disabled>Tare / Zero</button>
         <button id="disconnect" class="secondary" disabled>Disconnect</button>
       </div>
     </div>
@@ -74,27 +78,52 @@
   </section>
 
   <section class="panel">
-    <label for="maxRange">Gauge maximum (grams)</label>
-    <input id="maxRange" type="number" min="1" step="any" value="5000">
-    <p class="small">Set this to your load cell's rated capacity to scale the blue bar. This does not change the ESP32 calibration.</p>
-    <div class="controls">
-      <button id="zero" class="secondary" disabled>Zero display</button>
-      <button id="clear" class="secondary">Clear log</button>
+    <h2 style="font-size:1.1rem;margin:0 0 12px">Calibrate</h2>
+    <p class="small" style="margin-top:0">1. Empty the tray and click <b>Tare / Zero</b> above. 2. Place a known weight on the tray, enter its actual weight below, then click <b>Calculate</b>.</p>
+    <div class="row">
+      <div>
+        <label for="knownWeight">Known weight (grams)</label>
+        <input id="knownWeight" type="number" min="0.1" step="any" placeholder="e.g. 500">
+      </div>
+      <div>
+        <label for="currentFactor">Current CALIBRATION_FACTOR in .ino</label>
+        <input id="currentFactor" type="number" step="any" value="420">
+      </div>
     </div>
-    <p class="small">“Zero display” subtracts the current reading in this webpage only. To tare the actual scale, remove all weight and restart the ESP32, or add a tare command to the Arduino sketch.</p>
+    <div class="controls">
+      <button id="calcCalib" class="primary" disabled>Calculate CALIBRATION_FACTOR</button>
+    </div>
+    <div id="calibInfo" class="small" style="margin-top:10px">Connect ESP32 and tare with an empty tray to begin.</div>
+    <div id="calibOutput" class="codebox" style="display:none">
+      <code id="calibCode"></code>
+      <button id="copyCalib" class="secondary" type="button">Copy</button>
+    </div>
   </section>
 
   <section class="panel">
-    <div class="top"><h2 style="font-size:1.1rem;margin:0 0 12px">Serial log</h2><span class="small">Expected format: <code>Weight: 125.40 grams</code></span></div>
+    <label for="maxRange">Gauge maximum (grams)</label>
+    <input id="maxRange" type="number" min="1" step="any" value="1000">
+    <p class="small">Set this to your load cell's rated capacity to scale the blue bar. This does not change the ESP32 calibration.</p>
+    <div class="controls">
+      <button id="zero" class="secondary" disabled>Zero display (browser only)</button>
+      <button id="clear" class="secondary">Clear log</button>
+    </div>
+    <p class="small"><b>Tare / Zero</b> sends <code>TARE\n</code> to the ESP32 (with browser-only fallback if serial write is unavailable). <b>Zero display</b> subtracts the current reading in this webpage only.</p>
+  </section>
+
+  <section class="panel">
+    <div class="top"><h2 style="font-size:1.1rem;margin:0 0 12px">Serial log</h2><span class="small">Accepts JSON <code>{"weight_g":...}</code> or <code>Weight: 125.40 grams</code></span></div>
     <div id="log">Waiting for serial data…</div>
-    <p class="small">If the page connects but no weight appears, check that your sketch prints a line containing “Weight:” and that its baud rate is 115200.</p>
+    <p class="small">If the page connects but no weight appears, check that your sketch prints ShopFlow JSON (<code>"weight_g"</code>) or <code>Weight:</code> at 115200 baud.</p>
   </section>
 </main>
 <script>
 (() => {
   const $ = id => document.getElementById(id);
+  const encoder = new TextEncoder();
   let port = null, reader = null, keepReading = false, buffer = "";
-  let latestRaw = null, displayZero = 0, count = 0;
+  let latestRaw = null, latestRawAdc = null, tareRawAdc = null, displayZero = 0, count = 0;
+  let tareTimer = null;
   const logLines = [];
 
   function setStatus(message, connected) {
@@ -102,7 +131,9 @@
     $("dot").classList.toggle("live", !!connected);
     $("connect").disabled = !!connected;
     $("disconnect").disabled = !connected;
+    $("tare").disabled = !connected;
     $("zero").disabled = !connected || latestRaw === null;
+    $("calcCalib").disabled = !connected || latestRaw === null;
   }
   function log(message) {
     const stamp = new Date().toLocaleTimeString();
@@ -110,6 +141,18 @@
     while (logLines.length > 30) logLines.shift();
     $("log").textContent = logLines.join("\n");
     $("log").scrollTop = $("log").scrollHeight;
+  }
+  function updateCalibHint() {
+    if (!port) {
+      $("calibInfo").textContent = "Connect ESP32 and tare with an empty tray to begin.";
+      return;
+    }
+    if (latestRawAdc !== null) {
+      const zeroText = tareRawAdc !== null ? String(tareRawAdc) : "not captured yet (click Tare / Zero while empty)";
+      $("calibInfo").textContent = `Live raw ADC: ${latestRawAdc} | Empty tare ADC: ${zeroText}`;
+    } else if (latestRaw !== null) {
+      $("calibInfo").textContent = `Live reading: ${latestRaw.toFixed(2)} g (text mode; uses Current CALIBRATION_FACTOR for calculation).`;
+    }
   }
   function showWeight(raw) {
     latestRaw = raw;
@@ -119,15 +162,60 @@
     $("kg").textContent = (adjusted / 1000).toLocaleString(undefined, {minimumFractionDigits:4, maximumFractionDigits:4}) + " kg";
     $("unit").textContent = "grams";
     $("updated").textContent = new Date().toLocaleTimeString();
-    const max = Math.max(1, Number($("maxRange").value) || 5000);
+    const max = Math.max(1, Number($("maxRange").value) || 1000);
     $("fill").style.width = Math.max(0, Math.min(100, adjusted / max * 100)) + "%";
     $("count").textContent = String(count);
     $("zero").disabled = false;
+    $("calcCalib").disabled = false;
+    updateCalibHint();
   }
   function parseLine(line) {
     const trimmed = line.trim();
     if (!trimmed) return;
     log(trimmed);
+
+    if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
+      try {
+        const packet = JSON.parse(trimmed);
+        if (packet.event === "TARE_OK") {
+          if (tareTimer) { clearTimeout(tareTimer); tareTimer = null; }
+          displayZero = 0;
+          if (Number.isFinite(Number(packet.zero_offset))) {
+            tareRawAdc = Number(packet.zero_offset);
+          }
+          setStatus("Connected — ESP32 tared", true);
+          updateCalibHint();
+          return;
+        }
+        if (packet.event === "TARE_FAIL") {
+          if (tareTimer) { clearTimeout(tareTimer); tareTimer = null; }
+          setStatus("Tare failed — check HX711 wiring", true);
+          return;
+        }
+        if (packet.event === "HX711_TIMEOUT" || packet.event === "HX711_FAULT") {
+          setStatus("Connected, but HX711 fault/timeout", true);
+          return;
+        }
+        if (packet.event === "CALIB_OK" || packet.event === "CALIB_FAIL" || packet.event === "STATUS" || packet.event === "PONG") {
+          return;
+        }
+        if (typeof packet.raw === "number" && Number.isFinite(packet.raw)) {
+          latestRawAdc = packet.raw;
+          if (tareRawAdc === null && Math.abs(Number(packet.weight_g)) < 1.0) {
+            tareRawAdc = packet.raw;
+          }
+        }
+        if (typeof packet.weight_g === "number" && Number.isFinite(packet.weight_g)) {
+          count++;
+          showWeight(packet.weight_g);
+          $("count").textContent = String(count);
+          return;
+        }
+      } catch (_) {
+        // Fall through to text matcher if line is incomplete or non-JSON.
+      }
+    }
+
     // Matches e.g. "Weight: 125.40 grams" and negative values.
     const match = trimmed.match(/Weight\s*:\s*(-?\d+(?:\.\d+)?)/i);
     if (match) {
@@ -140,6 +228,23 @@
     } else if (/HX711 not found/i.test(trimmed)) {
       setStatus("Connected, but HX711 not found", true);
     }
+  }
+  async function sendSerialCommand(commandText) {
+    if (!port || !port.writable) return false;
+    const writer = port.writable.getWriter();
+    try {
+      await writer.write(encoder.encode(commandText));
+      return true;
+    } finally {
+      writer.releaseLock();
+    }
+  }
+  function applyClientSideZero(reason) {
+    if (latestRaw === null) return;
+    displayZero = latestRaw;
+    if (latestRawAdc !== null) tareRawAdc = latestRawAdc;
+    showWeight(latestRaw);
+    log(reason || "Webpage display zeroed (client-side fallback).");
   }
   async function readLoop() {
     keepReading = true;
@@ -175,6 +280,8 @@
     try {
       port = await navigator.serial.requestPort();
       await port.open({ baudRate: 115200 });
+      latestRaw = null; latestRawAdc = null; tareRawAdc = null; displayZero = 0; count = 0;
+      $("count").textContent = "0";
       setStatus("Connected — waiting for weight data", true);
       log("Connected at 115200 baud.");
       readLoop();
@@ -186,19 +293,93 @@
   });
   $("disconnect").addEventListener("click", async () => {
     keepReading = false;
+    if (tareTimer) { clearTimeout(tareTimer); tareTimer = null; }
     try {
       if (reader) await reader.cancel();
       if (port) await port.close();
     } catch (err) { log("Disconnect note: " + err.message); }
     port = null; reader = null; buffer = "";
+    latestRaw = null; latestRawAdc = null; tareRawAdc = null; displayZero = 0;
     setStatus("Disconnected", false);
+    updateCalibHint();
     log("Disconnected.");
   });
+  $("tare").addEventListener("click", async () => {
+    if (!port) return;
+    if (tareTimer) { clearTimeout(tareTimer); tareTimer = null; }
+    try {
+      const sent = await sendSerialCommand("TARE\n");
+      if (sent) {
+        displayZero = 0;
+        if (latestRawAdc !== null) tareRawAdc = latestRawAdc;
+        setStatus("Connected — taring ESP32…", true);
+        log("Sent command: TARE");
+        // Fallback to client-side zero if firmware does not acknowledge TARE_OK within 3.5s
+        tareTimer = setTimeout(() => {
+          tareTimer = null;
+          if (port && latestRaw !== null && Math.abs(latestRaw - displayZero) >= 2.0) {
+            applyClientSideZero("No TARE_OK from firmware; applied browser zero fallback.");
+          }
+          if (port) setStatus("Connected — live", true);
+        }, 3500);
+        return;
+      }
+    } catch (err) {
+      log("Serial tare write failed: " + err.message);
+    }
+    applyClientSideZero("Serial write unavailable; applied browser zero fallback.");
+  });
   $("zero").addEventListener("click", () => {
-    if (latestRaw !== null) {
-      displayZero = latestRaw;
-      showWeight(latestRaw);
-      log("Webpage display zeroed. Hardware scale calibration unchanged.");
+    applyClientSideZero("Webpage display zeroed. Hardware scale calibration unchanged.");
+  });
+  $("calcCalib").addEventListener("click", () => {
+    const known = Number($("knownWeight").value);
+    if (!Number.isFinite(known) || known <= 0) {
+      alert("Enter a valid known weight in grams greater than 0.");
+      return;
+    }
+    let factor = null;
+    let detail = "";
+    if (latestRawAdc !== null && tareRawAdc !== null) {
+      const rawDelta = latestRawAdc - tareRawAdc;
+      if (Math.abs(rawDelta) < 20) {
+        alert("Raw ADC change is too small. Tare with an empty tray first, then place the known weight on the tray.");
+        return;
+      }
+      factor = rawDelta / known;
+      detail = `Calculated from raw ADC delta (${rawDelta} counts / ${known} g).`;
+    } else if (latestRaw !== null) {
+      const currentFactor = Number($("currentFactor").value);
+      const measured = latestRaw - displayZero;
+      if (!Number.isFinite(currentFactor) || currentFactor === 0) {
+        alert("Enter a valid non-zero Current CALIBRATION_FACTOR.");
+        return;
+      }
+      if (Math.abs(measured) < 0.5) {
+        alert("Measured weight is near zero. Place the known weight on the tray first.");
+        return;
+      }
+      factor = (measured * currentFactor) / known;
+      detail = `Calculated from measured reading (${measured.toFixed(2)} g with factor ${currentFactor} / ${known} g).`;
+    } else {
+      alert("No weight reading received yet.");
+      return;
+    }
+    const formatted = factor.toFixed(2);
+    const snippet = `const float CALIBRATION_FACTOR = ${formatted}f;`;
+    $("calibCode").textContent = snippet;
+    $("calibOutput").style.display = "flex";
+    $("calibInfo").textContent = `${detail} Paste this line into firmware_hx711_esp32.ino and re-upload:`;
+  });
+  $("copyCalib").addEventListener("click", async () => {
+    const text = $("calibCode").textContent;
+    if (!text) return;
+    try {
+      await navigator.clipboard.writeText(text);
+      $("copyCalib").textContent = "Copied!";
+      setTimeout(() => { $("copyCalib").textContent = "Copy"; }, 1500);
+    } catch {
+      alert("Copy failed — please select and copy the line manually.");
     }
   });
   $("clear").addEventListener("click", () => {
@@ -207,8 +388,11 @@
   });
   $("maxRange").addEventListener("input", () => { if (latestRaw !== null) showWeight(latestRaw); });
   navigator.serial?.addEventListener("disconnect", () => {
+    if (tareTimer) { clearTimeout(tareTimer); tareTimer = null; }
     setStatus("USB device disconnected", false);
     port = null; keepReading = false;
+    latestRaw = null; latestRawAdc = null; tareRawAdc = null; displayZero = 0;
+    updateCalibHint();
   });
 })();
 </script>

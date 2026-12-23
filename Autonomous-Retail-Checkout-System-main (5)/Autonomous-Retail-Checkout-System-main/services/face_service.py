@@ -28,9 +28,11 @@ def get_face_app() -> FaceAnalysis:
     """Lazy-load the FaceAnalysis model with ArcFace ONNX."""
     global _face_app
     if _face_app is None:
+        import config
+        force_cpu = bool(getattr(config, "FORCE_CPU_ONLY", False))
         logger.info("Initializing InsightFace FaceAnalysis (buffalo_s)...")
         app = FaceAnalysis(name="buffalo_s", providers=["CPUExecutionProvider"])
-        app.prepare(ctx_id=0, det_size=(640, 640))
+        app.prepare(ctx_id=-1 if force_cpu else 0, det_size=(640, 640))
         _face_app = app
         logger.info("InsightFace FaceAnalysis loaded successfully.")
     return _face_app

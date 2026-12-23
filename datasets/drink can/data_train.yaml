@@ -1,0 +1,6 @@
+path: C:/Users/USER/OneDrive/Desktop/Shopflow/datasets/drink can
+train: train/images
+val: valid/images
+
+nc: 9
+names: ['2pro240ml', 'Welch355ml', 'apple250ml', 'bongbong340ml', 'coca350ml', 'geto240ml', 'orange250ml', 'pine250ml', 'sprite335ml']

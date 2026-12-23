@@ -129,7 +129,7 @@ public class SessionManager {
                 .putString(KEY_ACTIVE_START_TIME, startTime != null ? startTime : "")
                 .putString(KEY_SESSION_STATUS, status != null ? status : "ACTIVE")
                 .putString(KEY_PAYMENT_STATUS, paymentStatus != null ? paymentStatus : "PENDING")
-                .putBoolean(KEY_PAYMENT_PENDING, !"PAID".equalsIgnoreCase(paymentStatus))
+                .putBoolean(KEY_PAYMENT_PENDING, !"PAID".equalsIgnoreCase(paymentStatus) && itemCount > 0 && total > 0.0f)
                 .putBoolean(KEY_EXIT_ALLOWED, exitAllowed)
                 .putLong(KEY_LAST_SYNC_TIMESTAMP, System.currentTimeMillis())
                 .apply();

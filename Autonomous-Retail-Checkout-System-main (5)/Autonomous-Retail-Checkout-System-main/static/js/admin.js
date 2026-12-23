@@ -98,7 +98,7 @@
             testBtn.innerHTML = '<span class="btn-loader" style="display:inline-block;width:16px;height:16px;border:2px solid rgba(255,255,255,0.3);border-top-color:#fff;border-radius:50%;animation:spin 0.7s linear infinite"></span> Testing…';
 
             try {
-                const response = await fetch('/admin/api/test-cameras', {
+                const response = await fetch('/admin/api/test-camera', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({

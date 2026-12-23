@@ -38,6 +38,7 @@ import com.shopflow.app.network.ApiClient;
 import java.text.NumberFormat;
 import java.util.List;
 import java.util.Locale;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Main customer dashboard for ShopFlow.
@@ -60,6 +61,8 @@ public class MainActivity extends BaseActivity implements NavigationView.OnNavig
     private final Handler pollHandler = new Handler(Looper.getMainLooper());
     private boolean isPollingActive = false;
     private boolean isSyncInProgress = false;
+    private boolean isServerOffline = false;
+    private int syncGeneration = 0;
     private CustomerSession currentSession = null;
     private ShoppingCart currentCart = null;
     private long lastSyncTimestamp = 0L;
@@ -207,7 +210,11 @@ public class MainActivity extends BaseActivity implements NavigationView.OnNavig
     protected void onResume() {
         super.onResume();
         setupDrawerHeader();
-        startPolling();
+        if (!isPollingActive) {
+            startPolling();
+        } else {
+            syncActiveSession(true);
+        }
         syncCustomerHistoryAndStats();
     }
 
@@ -221,15 +228,25 @@ public class MainActivity extends BaseActivity implements NavigationView.OnNavig
     protected void onStop() {
         super.onStop();
         stopPolling();
+        syncGeneration++;
+        isSyncInProgress = false;
         apiClient.cancelCallsWithTag("active-session");
     }
 
     @Override
     protected void onDestroy() {
         stopPolling();
+        syncGeneration++;
+        isSyncInProgress = false;
+        pollHandler.removeCallbacksAndMessages(null);
+        apiClient.cancelCallsWithTag("active-session");
+        apiClient.cancelCallsWithTag("session-cart");
+        apiClient.cancelCallsWithTag("customer-history");
         if (activeCartSheetDialog != null && activeCartSheetDialog.isShowing()) {
             activeCartSheetDialog.dismiss();
         }
+        activeCartSheetDialog = null;
+        activeCartSheetView = null;
         super.onDestroy();
     }
 
@@ -237,13 +254,15 @@ public class MainActivity extends BaseActivity implements NavigationView.OnNavig
     protected void onNetworkRestored() {
         super.onNetworkRestored();
         updateStatusIndicator("SYNCING...", R.color.primary, true);
-        startPolling();
+        isPollingActive = true;
+        syncActiveSession(true);
         syncCustomerHistoryAndStats();
     }
 
     @Override
     protected void onNetworkLost() {
         super.onNetworkLost();
+        isServerOffline = true;
         updateStatusIndicator("OFFLINE", R.color.error, false);
         stopPolling();
     }
@@ -331,6 +350,32 @@ public class MainActivity extends BaseActivity implements NavigationView.OnNavig
 
         if (cardLastVisit != null) {
             cardLastVisit.setOnClickListener(v -> openHistorySheet());
+        }
+
+        if (layoutLiveStatusPill != null) {
+            layoutLiveStatusPill.setOnClickListener(v -> {
+                if (isServerOffline) {
+                    new AlertDialog.Builder(this)
+                            .setTitle("Server Connection Offline")
+                            .setMessage("Unable to reach ShopFlow server at:\n" + apiClient.getBaseUrl()
+                                    + "\n\nMake sure the backend is running and your phone is on the same network (or connected via USB ADB).")
+                            .setPositiveButton("Retry Now", (d, w) -> {
+                                updateStatusIndicator("SYNCING...", R.color.primary, true);
+                                isPollingActive = true;
+                                syncActiveSession(true);
+                                syncCustomerHistoryAndStats();
+                            })
+                            .setNeutralButton("Server Settings", (d, w) ->
+                                    startActivity(new Intent(MainActivity.this, SettingsActivity.class)))
+                            .setNegativeButton("Close", null)
+                            .show();
+                } else {
+                    updateStatusIndicator("SYNCING...", R.color.primary, true);
+                    isPollingActive = true;
+                    syncActiveSession(true);
+                    syncCustomerHistoryAndStats();
+                }
+            });
         }
     }
 
@@ -440,33 +485,45 @@ public class MainActivity extends BaseActivity implements NavigationView.OnNavig
      * GET /api/shopping/customer/<customer_id>/active-session
      */
     private void syncActiveSession() {
+        syncActiveSession(false);
+    }
+
+    private void syncActiveSession(boolean force) {
+        if (isFinishing() || isDestroyed()) {
+            return;
+        }
         if (!isNetworkAvailable()) {
+            isSyncInProgress = false;
+            isServerOffline = true;
             updateStatusIndicator("OFFLINE", R.color.error, false);
+            scheduleNextPoll(IDLE_POLL_INTERVAL_MS);
             return;
         }
 
-        if (isSyncInProgress) {
+        if (isSyncInProgress && !force) {
             scheduleNextPoll(ACTIVE_POLL_INTERVAL_MS);
             return;
         }
 
+        if (force) {
+            apiClient.cancelCallsWithTag("active-session");
+        }
+
         isSyncInProgress = true;
+        final int reqGen = ++syncGeneration;
         String custId = customerId.isEmpty() ? sessionManager.getCustomerId() : customerId;
 
         apiClient.getActiveShoppingSession(custId, new ApiCallback<CustomerSession>() {
             @Override
             public void onSuccess(CustomerSession session) {
+                if (reqGen != syncGeneration || isFinishing() || isDestroyed()) {
+                    return;
+                }
                 isSyncInProgress = false;
+                isServerOffline = false;
                 lastSyncTimestamp = System.currentTimeMillis();
 
                 if (session != null && session.isActive()) {
-                    boolean sessionChanged = currentSession == null
-                            || !session.getSessionId().equals(currentSession.getSessionId())
-                            || session.getItemCount() != currentSession.getItemCount()
-                            || session.getTotal() != currentSession.getTotal()
-                            || !session.getPaymentStatus().equals(currentSession.getPaymentStatus())
-                            || session.isExitAllowed() != currentSession.isExitAllowed();
-
                     currentSession = session;
                     currentCart = session.getCart();
 
@@ -486,7 +543,7 @@ public class MainActivity extends BaseActivity implements NavigationView.OnNavig
                     // Update live indicator
                     if (session.isPaid()) {
                         updateStatusIndicator("PAID • Exit Allowed", R.color.success, true);
-                    } else if (session.isPendingPayment()) {
+                    } else if (session.isPendingPayment() && session.getItemCount() > 0 && session.getTotal() > 0.0) {
                         updateStatusIndicator("LIVE • Cart Synced", R.color.primary, true);
                     } else {
                         updateStatusIndicator("ACTIVE", R.color.primary, true);
@@ -514,6 +571,10 @@ public class MainActivity extends BaseActivity implements NavigationView.OnNavig
                     bindInactiveShoppingUi();
                     updateStatusIndicator("NOT SHOPPING", R.color.text_muted, false);
 
+                    if (activeCartSheetDialog != null && activeCartSheetDialog.isShowing() && activeCartSheetView != null) {
+                        refreshCartSheetViewData(activeCartSheetView, null, null);
+                    }
+
                     // Idle polling interval
                     scheduleNextPoll(IDLE_POLL_INTERVAL_MS);
                 }
@@ -521,10 +582,15 @@ public class MainActivity extends BaseActivity implements NavigationView.OnNavig
 
             @Override
             public void onError(String errorMessage, int statusCode) {
+                if (reqGen != syncGeneration || isFinishing() || isDestroyed()) {
+                    return;
+                }
                 isSyncInProgress = false;
                 if (statusCode == -1) {
+                    isServerOffline = true;
                     updateStatusIndicator("OFFLINE", R.color.error, false);
                 } else {
+                    isServerOffline = false;
                     updateStatusIndicator("SYNC RETRY", R.color.bio_amber, false);
                 }
                 scheduleNextPoll(IDLE_POLL_INTERVAL_MS);
@@ -562,16 +628,21 @@ public class MainActivity extends BaseActivity implements NavigationView.OnNavig
             tvStatusCartCount.setText(count + (count == 1 ? " item in cart" : " items in cart"));
         }
 
-        // Payment Card UI
-        if (cardPaymentStatus != null) cardPaymentStatus.setVisibility(View.VISIBLE);
+        // Payment Card UI — empty-cart guard: never show Payment Pending or ₹0 bill when cart is empty
         boolean isPaid = session.isPaid();
+        boolean hasBillableItems = session.getItemCount() > 0 && session.getTotal() > 0.0;
+        boolean showPendingPayment = !isPaid && hasBillableItems && session.isPendingPayment();
         String formattedTotal = session.getFormattedTotal();
+
+        if (cardPaymentStatus != null) {
+            cardPaymentStatus.setVisibility((isPaid || showPendingPayment) ? View.VISIBLE : View.GONE);
+        }
 
         if (isPaid) {
             if (layoutPaymentPending != null) layoutPaymentPending.setVisibility(View.GONE);
             if (layoutPaymentCompleted != null) layoutPaymentCompleted.setVisibility(View.VISIBLE);
             if (tvPaymentCompletedAmount != null) tvPaymentCompletedAmount.setText(formattedTotal);
-        } else {
+        } else if (showPendingPayment) {
             if (layoutPaymentPending != null) layoutPaymentPending.setVisibility(View.VISIBLE);
             if (layoutPaymentCompleted != null) layoutPaymentCompleted.setVisibility(View.GONE);
             if (tvPaymentCartCount != null) {
@@ -579,6 +650,9 @@ public class MainActivity extends BaseActivity implements NavigationView.OnNavig
                 tvPaymentCartCount.setText(count + (count == 1 ? " item in your cart" : " items in your cart"));
             }
             if (tvPaymentAmount != null) tvPaymentAmount.setText(formattedTotal);
+        } else {
+            if (layoutPaymentPending != null) layoutPaymentPending.setVisibility(View.GONE);
+            if (layoutPaymentCompleted != null) layoutPaymentCompleted.setVisibility(View.GONE);
         }
 
         // Cart Preview UI
@@ -611,6 +685,8 @@ public class MainActivity extends BaseActivity implements NavigationView.OnNavig
         if (layoutShoppingInactive != null) layoutShoppingInactive.setVisibility(View.VISIBLE);
 
         if (cardPaymentStatus != null) cardPaymentStatus.setVisibility(View.GONE);
+        if (layoutPaymentPending != null) layoutPaymentPending.setVisibility(View.GONE);
+        if (layoutPaymentCompleted != null) layoutPaymentCompleted.setVisibility(View.GONE);
 
         if (layoutCartPreviewActive != null) layoutCartPreviewActive.setVisibility(View.GONE);
         if (layoutCartPreviewEmpty != null) layoutCartPreviewEmpty.setVisibility(View.VISIBLE);
@@ -661,15 +737,28 @@ public class MainActivity extends BaseActivity implements NavigationView.OnNavig
     // =========================================================================
 
     private void openCartSheet() {
-        activeCartSheetDialog = new BottomSheetDialog(this);
-        activeCartSheetView = getLayoutInflater().inflate(R.layout.layout_cart_sheet, null);
-        activeCartSheetDialog.setContentView(activeCartSheetView);
+        if (isFinishing() || isDestroyed()) return;
+        if (activeCartSheetDialog != null && activeCartSheetDialog.isShowing()) {
+            activeCartSheetDialog.dismiss();
+        }
 
-        TextView tvSheetSessionId = activeCartSheetView.findViewById(R.id.tvSheetSessionId);
-        ProgressBar pbCartSheetLoading = activeCartSheetView.findViewById(R.id.pbCartSheetLoading);
-        LinearLayout layoutCartSheetEmpty = activeCartSheetView.findViewById(R.id.layoutCartSheetEmpty);
-        LinearLayout layoutCartSheetContent = activeCartSheetView.findViewById(R.id.layoutCartSheetContent);
-        MaterialButton btnSheetPay = activeCartSheetView.findViewById(R.id.btnSheetPay);
+        final BottomSheetDialog sheetDialog = new BottomSheetDialog(this);
+        final View sheetView = getLayoutInflater().inflate(R.layout.layout_cart_sheet, null);
+        sheetDialog.setContentView(sheetView);
+        sheetDialog.setOnDismissListener(d -> {
+            if (activeCartSheetDialog == sheetDialog) {
+                activeCartSheetDialog = null;
+                activeCartSheetView = null;
+            }
+        });
+        activeCartSheetDialog = sheetDialog;
+        activeCartSheetView = sheetView;
+
+        TextView tvSheetSessionId = sheetView.findViewById(R.id.tvSheetSessionId);
+        ProgressBar pbCartSheetLoading = sheetView.findViewById(R.id.pbCartSheetLoading);
+        LinearLayout layoutCartSheetEmpty = sheetView.findViewById(R.id.layoutCartSheetEmpty);
+        LinearLayout layoutCartSheetContent = sheetView.findViewById(R.id.layoutCartSheetContent);
+        MaterialButton btnSheetPay = sheetView.findViewById(R.id.btnSheetPay);
 
         // If no active session, show empty state immediately
         if (currentSession == null || !currentSession.isActive()) {
@@ -680,7 +769,7 @@ public class MainActivity extends BaseActivity implements NavigationView.OnNavig
                 btnSheetPay.setEnabled(false);
                 btnSheetPay.setText("No Active Cart");
             }
-            activeCartSheetDialog.show();
+            sheetDialog.show();
             return;
         }
 
@@ -692,27 +781,35 @@ public class MainActivity extends BaseActivity implements NavigationView.OnNavig
 
         // First present current cached session data immediately if available
         if (currentCart != null && !currentCart.isEmpty()) {
-            refreshCartSheetViewData(activeCartSheetView, currentSession, currentCart);
+            refreshCartSheetViewData(sheetView, currentSession, currentCart);
             if (pbCartSheetLoading != null) pbCartSheetLoading.setVisibility(View.GONE);
             if (layoutCartSheetContent != null) layoutCartSheetContent.setVisibility(View.VISIBLE);
         }
 
-        activeCartSheetDialog.show();
+        sheetDialog.show();
 
-        // Refresh live cart from backend
-        apiClient.getCart(currentSession.getSessionId(), new ApiCallback<ShoppingCart>() {
+        final String requestedSessionId = currentSession.getSessionId();
+        apiClient.cancelCallsWithTag("session-cart");
+        apiClient.getCart(requestedSessionId, new ApiCallback<ShoppingCart>() {
             @Override
             public void onSuccess(ShoppingCart cart) {
-                currentCart = cart;
-                if (pbCartSheetLoading != null) pbCartSheetLoading.setVisibility(View.GONE);
-
-                if (activeCartSheetDialog != null && activeCartSheetDialog.isShowing() && activeCartSheetView != null) {
-                    refreshCartSheetViewData(activeCartSheetView, currentSession, cart);
+                if (isFinishing() || isDestroyed() || !sheetDialog.isShowing()) {
+                    return;
                 }
+                if (pbCartSheetLoading != null) pbCartSheetLoading.setVisibility(View.GONE);
+                if (currentSession == null || !requestedSessionId.equals(currentSession.getSessionId())) {
+                    refreshCartSheetViewData(sheetView, currentSession, currentCart);
+                    return;
+                }
+                currentCart = cart;
+                refreshCartSheetViewData(sheetView, currentSession, cart);
             }
 
             @Override
             public void onError(String errorMessage, int statusCode) {
+                if (isFinishing() || isDestroyed() || !sheetDialog.isShowing()) {
+                    return;
+                }
                 if (pbCartSheetLoading != null) pbCartSheetLoading.setVisibility(View.GONE);
                 if (currentCart == null || currentCart.isEmpty()) {
                     if (layoutCartSheetEmpty != null) layoutCartSheetEmpty.setVisibility(View.VISIBLE);
@@ -724,11 +821,14 @@ public class MainActivity extends BaseActivity implements NavigationView.OnNavig
     }
 
     private void refreshCartSheetViewData(View sheetView, CustomerSession session, ShoppingCart cart) {
-        if (sheetView == null || session == null) return;
+        if (sheetView == null) return;
 
         TextView tvSheetSessionId = sheetView.findViewById(R.id.tvSheetSessionId);
         ProgressBar pbCartSheetLoading = sheetView.findViewById(R.id.pbCartSheetLoading);
         LinearLayout layoutCartSheetEmpty = sheetView.findViewById(R.id.layoutCartSheetEmpty);
+        if (pbCartSheetLoading != null) {
+            pbCartSheetLoading.setVisibility(View.GONE);
+        }
         LinearLayout layoutCartSheetContent = sheetView.findViewById(R.id.layoutCartSheetContent);
         LinearLayout llSheetCartItems = sheetView.findViewById(R.id.llSheetCartItems);
         LinearLayout layoutSheetSubtotal = sheetView.findViewById(R.id.layoutSheetSubtotal);
@@ -739,7 +839,18 @@ public class MainActivity extends BaseActivity implements NavigationView.OnNavig
         TextView tvSheetTotal = sheetView.findViewById(R.id.tvSheetTotal);
         MaterialButton btnSheetPay = sheetView.findViewById(R.id.btnSheetPay);
 
-        if (tvSheetSessionId != null) tvSessionId.setText(session.getSessionId());
+        if (session == null || !session.isActive()) {
+            if (tvSheetSessionId != null) tvSheetSessionId.setText("No Session");
+            if (layoutCartSheetContent != null) layoutCartSheetContent.setVisibility(View.GONE);
+            if (layoutCartSheetEmpty != null) layoutCartSheetEmpty.setVisibility(View.VISIBLE);
+            if (btnSheetPay != null) {
+                btnSheetPay.setEnabled(false);
+                btnSheetPay.setText("No Active Cart");
+            }
+            return;
+        }
+
+        if (tvSheetSessionId != null) tvSheetSessionId.setText(session.getSessionId());
 
         if (cart == null || cart.isEmpty()) {
             if (layoutCartSheetContent != null) layoutCartSheetContent.setVisibility(View.GONE);
@@ -829,6 +940,9 @@ public class MainActivity extends BaseActivity implements NavigationView.OnNavig
         apiClient.payForSession(session.getSessionId(), "APP", new ApiCallback<PaymentResult>() {
             @Override
             public void onSuccess(PaymentResult result) {
+                if (isFinishing() || isDestroyed()) {
+                    return;
+                }
                 if (result.isSuccess() && "PAID".equalsIgnoreCase(result.getPaymentStatus())) {
                     Toast.makeText(
                             MainActivity.this,
@@ -840,8 +954,18 @@ public class MainActivity extends BaseActivity implements NavigationView.OnNavig
                     btnPay.setEnabled(false);
                     btnPay.setBackgroundTintList(ColorStateList.valueOf(ContextCompat.getColor(MainActivity.this, R.color.success)));
 
-                    // Trigger immediate session sync to update all UI
-                    syncActiveSession();
+                    // Force immediate session sync to update all UI
+                    syncActiveSession(true);
+                    syncCustomerHistoryAndStats();
+                } else if (result.isSuccess() && "NO_PURCHASE".equalsIgnoreCase(result.getPaymentStatus())) {
+                    Toast.makeText(
+                            MainActivity.this,
+                            "Cart is empty — no payment required.",
+                            Toast.LENGTH_SHORT
+                    ).show();
+                    btnPay.setEnabled(false);
+                    btnPay.setText("Cart is Empty");
+                    syncActiveSession(true);
                     syncCustomerHistoryAndStats();
                 } else {
                     btnPay.setEnabled(true);
@@ -853,6 +977,9 @@ public class MainActivity extends BaseActivity implements NavigationView.OnNavig
 
             @Override
             public void onError(String errorMessage, int statusCode) {
+                if (isFinishing() || isDestroyed()) {
+                    return;
+                }
                 btnPay.setEnabled(true);
                 btnPay.setText("Pay Now");
                 Toast.makeText(MainActivity.this, "Payment error: " + errorMessage, Toast.LENGTH_LONG).show();
@@ -883,6 +1010,9 @@ public class MainActivity extends BaseActivity implements NavigationView.OnNavig
         apiClient.getShoppingHistory(custId, new ApiCallback<List<ShoppingHistoryItem>>() {
             @Override
             public void onSuccess(List<ShoppingHistoryItem> historyList) {
+                if (isFinishing() || isDestroyed() || !dialog.isShowing()) {
+                    return;
+                }
                 if (pbLoading != null) pbLoading.setVisibility(View.GONE);
 
                 if (historyList == null || historyList.isEmpty()) {
@@ -913,6 +1043,9 @@ public class MainActivity extends BaseActivity implements NavigationView.OnNavig
 
             @Override
             public void onError(String errorMessage, int statusCode) {
+                if (isFinishing() || isDestroyed() || !dialog.isShowing()) {
+                    return;
+                }
                 if (pbLoading != null) pbLoading.setVisibility(View.GONE);
                 if (layoutEmpty != null) layoutEmpty.setVisibility(View.VISIBLE);
                 Toast.makeText(MainActivity.this, "Unable to load history: " + errorMessage, Toast.LENGTH_SHORT).show();
@@ -940,15 +1073,24 @@ public class MainActivity extends BaseActivity implements NavigationView.OnNavig
     }
 
     private void updateCustomerStatsFromHistory(List<ShoppingHistoryItem> historyList) {
-        if (historyList == null) return;
+        if (historyList == null || isFinishing() || isDestroyed()) return;
 
-        int totalVisits = historyList.size();
+        int totalVisits = 0;
         float totalSpent = 0.0f;
         int itemsPurchased = 0;
+        ShoppingHistoryItem latestCompleted = null;
 
         for (ShoppingHistoryItem h : historyList) {
-            totalSpent += h.getTotal();
-            itemsPurchased += h.getItemCount();
+            if (h.isCompletedOrPaid()) {
+                totalVisits++;
+                if (latestCompleted == null) {
+                    latestCompleted = h;
+                }
+                if (h.getItemCount() > 0 && h.getTotal() > 0.0) {
+                    totalSpent += (float) h.getTotal();
+                    itemsPurchased += h.getItemCount();
+                }
+            }
         }
 
         // Cache in SessionManager
@@ -963,15 +1105,20 @@ public class MainActivity extends BaseActivity implements NavigationView.OnNavig
         }
         if (tvStatItems != null) tvStatItems.setText(String.valueOf(itemsPurchased));
 
-        // Update Last Visit Card with most recent session
-        if (!historyList.isEmpty()) {
-            ShoppingHistoryItem latest = historyList.get(0);
-            sessionManager.saveLastVisit(latest.getFormattedDate(), latest.getItemCount(), (float) latest.getTotal());
+        // Update Last Visit Card with most recent completed/paid session
+        if (latestCompleted != null) {
+            sessionManager.saveLastVisit(
+                    latestCompleted.getFormattedDate(),
+                    latestCompleted.getItemCount(),
+                    (float) latestCompleted.getTotal()
+            );
 
-            if (tvLastVisitDate != null) tvLastVisitDate.setText(latest.getFormattedDate());
+            if (tvLastVisitDate != null) tvLastVisitDate.setText(latestCompleted.getFormattedDate());
             if (tvLastVisitSummary != null) {
                 NumberFormat nf = NumberFormat.getCurrencyInstance(new Locale("en", "IN"));
-                tvLastVisitSummary.setText(latest.getItemCount() + " items purchased • " + nf.format(latest.getTotal()));
+                tvLastVisitSummary.setText(
+                        latestCompleted.getItemCount() + " items purchased • " + nf.format(latestCompleted.getTotal())
+                );
             }
         }
     }
@@ -1052,15 +1199,66 @@ public class MainActivity extends BaseActivity implements NavigationView.OnNavig
         new AlertDialog.Builder(this)
                 .setTitle("Log Out")
                 .setMessage("Are you sure you want to log out of ShopFlow?")
-                .setPositiveButton("Log Out", (dialog, which) -> {
-                    stopPolling();
-                    sessionManager.clearSession();
-                    Intent intent = new Intent(MainActivity.this, LoginActivity.class);
-                    intent.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK);
-                    startActivity(intent);
-                    finish();
-                })
+                .setPositiveButton("Log Out", (dialog, which) -> performLogout())
                 .setNegativeButton("Cancel", null)
                 .show();
+    }
+
+    private void performLogout() {
+        stopPolling();
+        syncGeneration++;
+        isSyncInProgress = false;
+        apiClient.cancelCallsWithTag("active-session");
+        apiClient.cancelCallsWithTag("session-cart");
+        if (activeCartSheetDialog != null && activeCartSheetDialog.isShowing()) {
+            activeCartSheetDialog.dismiss();
+        }
+        activeCartSheetDialog = null;
+        activeCartSheetView = null;
+
+        String custId = customerId.isEmpty() ? sessionManager.getCustomerId() : customerId;
+        if (!isNetworkAvailable() || custId == null || custId.trim().isEmpty()) {
+            finishLogoutNavigation();
+            return;
+        }
+
+        final AtomicBoolean navigated = new AtomicBoolean(false);
+        final Runnable fallbackNav = () -> {
+            if (navigated.compareAndSet(false, true)) {
+                finishLogoutNavigation();
+            }
+        };
+        pollHandler.postDelayed(fallbackNav, 1500);
+
+        apiClient.logoutCustomer(custId, new ApiCallback<Boolean>() {
+            @Override
+            public void onSuccess(Boolean result) {
+                pollHandler.removeCallbacks(fallbackNav);
+                if (navigated.compareAndSet(false, true)) {
+                    finishLogoutNavigation();
+                }
+            }
+
+            @Override
+            public void onError(String errorMessage, int statusCode) {
+                pollHandler.removeCallbacks(fallbackNav);
+                if (navigated.compareAndSet(false, true)) {
+                    finishLogoutNavigation();
+                }
+            }
+        });
+    }
+
+    private void finishLogoutNavigation() {
+        if (isFinishing() || isDestroyed()) {
+            return;
+        }
+        currentSession = null;
+        currentCart = null;
+        sessionManager.clearSession();
+        Intent intent = new Intent(MainActivity.this, LoginActivity.class);
+        intent.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK);
+        startActivity(intent);
+        finish();
     }
 }

@@ -102,9 +102,57 @@ public class ShoppingModelsTest {
         assertNotNull(session);
         assertTrue(session.isActive());
         assertFalse(session.isPaid());
-        assertTrue(session.isPendingPayment());
+        assertFalse(session.isPendingPayment());
         assertFalse(session.isExitAllowed());
         assertFalse(session.isCompleted());
+    }
+
+    @Test
+    public void testCustomerSessionEmptyPendingPaymentSuppressedAndIstFormatting() throws Exception {
+        // 0-item / ₹0.00 session must never report pending payment even if backend status says PENDING
+        JSONObject emptyCart = new JSONObject();
+        emptyCart.put("item_count", 0);
+        emptyCart.put("subtotal", "0.00");
+        emptyCart.put("total", "0.00");
+
+        JSONObject sessionJson = new JSONObject();
+        sessionJson.put("session_id", "SESS-2A1EC4350620");
+        sessionJson.put("customer_id", "CUST000007");
+        sessionJson.put("status", "ACTIVE");
+        sessionJson.put("payment_status", "PENDING");
+        sessionJson.put("requires_payment", false);
+        sessionJson.put("bill_generated", false);
+        sessionJson.put("started_at", "2026-12-22T16:40:00.900000+05:30");
+        sessionJson.put("cart", emptyCart);
+
+        CustomerSession session = CustomerSession.fromJson(sessionJson);
+        assertNotNull(session);
+        assertTrue(session.isActive());
+        assertFalse(session.isPendingPayment());
+        assertFalse(session.isBillGenerated());
+        assertEquals("04:40 PM", session.getFormattedStartTime());
+
+        // UTC 'Z' timestamp converts cleanly to IST without double conversion
+        JSONObject utcJson = new JSONObject(sessionJson.toString());
+        utcJson.put("started_at", "2026-12-22T11:10:00Z");
+        CustomerSession utcSession = CustomerSession.fromJson(utcJson);
+        assertNotNull(utcSession);
+        assertEquals("04:40 PM", utcSession.getFormattedStartTime());
+
+        // Non-empty unpaid cart reports pending payment
+        JSONObject nonEmptyCart = new JSONObject();
+        nonEmptyCart.put("item_count", 1);
+        nonEmptyCart.put("subtotal", "20.00");
+        nonEmptyCart.put("total", "20.00");
+        JSONObject billableJson = new JSONObject(sessionJson.toString());
+        billableJson.put("requires_payment", true);
+        billableJson.put("bill_generated", true);
+        billableJson.put("cart", nonEmptyCart);
+
+        CustomerSession billableSession = CustomerSession.fromJson(billableJson);
+        assertNotNull(billableSession);
+        assertTrue(billableSession.isPendingPayment());
+        assertTrue(billableSession.isBillGenerated());
     }
 
     @Test

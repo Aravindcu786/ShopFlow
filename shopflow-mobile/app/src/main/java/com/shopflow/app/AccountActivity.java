@@ -46,8 +46,8 @@ public class AccountActivity extends BaseActivity {
         if (tvInitials != null) tvInitials.setText(initials);
         if (tvName != null) tvName.setText(fullName.isEmpty() ? "Valued Customer" : fullName);
         if (tvCustomerId != null) tvCustomerId.setText("Customer ID: " + customerId);
-        if (tvEmail != null) tvEmail.setText(email);
-        if (tvPhone != null) tvPhone.setText(phone);
+        if (tvEmail != null) tvEmail.setText(email.isEmpty() ? "Not set" : email);
+        if (tvPhone != null) tvPhone.setText(phone.isEmpty() ? "Not provided" : phone);
 
         if (tvFaceStatus != null) {
             if (faceEnrolled) {

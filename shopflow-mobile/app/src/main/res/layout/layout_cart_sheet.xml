@@ -111,12 +111,19 @@
         android:orientation="vertical"
         android:visibility="visible">
 
-        <!-- Dynamic Items Container -->
-        <LinearLayout
-            android:id="@+id/llSheetCartItems"
+        <!-- Dynamic Items Container (scrollable for large carts) -->
+        <androidx.core.widget.NestedScrollView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:orientation="vertical" />
+            android:fillViewport="false"
+            android:overScrollMode="ifContentScrolls">
+
+            <LinearLayout
+                android:id="@+id/llSheetCartItems"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical" />
+        </androidx.core.widget.NestedScrollView>
 
         <View
             android:layout_width="match_parent"

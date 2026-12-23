@@ -34,8 +34,8 @@ public class CartItem {
             return new CartItem("", "", 0, 0.0, 0.0, "");
         }
 
-        String productId = json.optString("product_id", "");
-        String name = json.optString("name", productId);
+        String productId = json.isNull("product_id") ? "" : json.optString("product_id", "");
+        String name = json.isNull("name") ? productId : json.optString("name", productId);
         int quantity = json.optInt("quantity", 1);
 
         double unitPrice = 0.0;
@@ -52,7 +52,7 @@ public class CartItem {
             subtotal = json.optDouble("subtotal", unitPrice * quantity);
         }
 
-        String lastSensorId = json.optString("last_sensor_id", "");
+        String lastSensorId = json.isNull("last_sensor_id") ? "" : json.optString("last_sensor_id", "");
 
         return new CartItem(productId, name, quantity, unitPrice, subtotal, lastSensorId);
     }

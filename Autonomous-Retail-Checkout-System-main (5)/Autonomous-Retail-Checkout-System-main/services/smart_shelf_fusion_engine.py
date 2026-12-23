@@ -86,11 +86,13 @@ class ProductConfig:
 class FusionConfig:
     """Engine configuration thresholds and operational windows."""
     # Temporal coincidence window between hand retraction and weight settling (ms -> seconds)
-    coincidence_window_s: float = 0.70  # 600-800ms window
+    coincidence_window_s: float = 1.80  # Physical HX711 settling + 5-pt median window
     # Settling detection parameters
     settling_window_size: int = 10      # Number of consecutive weight samples for variance check
     settling_variance_threshold: float = 2.5  # Max standard deviation (g) for steady-state
     settling_min_duration_s: float = 0.20     # Minimum time load cell must remain steady
+    # Commit settled PICK/PUT_BACK even if hand stays inside large SHELF_ROI for this duration
+    in_roi_settle_commit_s: float = 0.60
     # Weight activation thresholds
     min_event_weight_g: float = 40.0   # Minimum abs(delta) to trigger a physical item event
     transient_noise_spike_g: float = 15.0  # Min deviation to trigger INTERACTION_DETECTED state
@@ -101,6 +103,8 @@ class FusionConfig:
     retraction_timeout_s: float = 1.5  # Max duration waiting for weight settling after retraction
     # Baseline slow drift tracking
     baseline_ema_alpha: float = 0.02   # Exponential moving average factor for ambient drift tare
+    # Post-commit debounce to suppress duplicate cart updates from load-cell rebound
+    post_commit_debounce_s: float = 1.2
 
 
 @dataclass
@@ -206,9 +210,14 @@ class SmartShelfFusionEngine:
         # Retraction and settling alignment markers
         self.last_retraction_timestamp: Optional[float] = None
         self.last_retraction_shopper_id: Optional[str] = None
+        self.last_retraction_perf_ns: Optional[int] = None
+        self.last_settled_entry_perf_ns: Optional[int] = None
+        self.last_settled_entry_perf: Optional[float] = None
+        self._in_roi_settled_since: Optional[float] = None
 
-        # Event ID counter
+        # Event ID counter and commit debounce
         self._event_counter: int = 0
+        self._last_commit_time: float = -1e9
 
     # ------------------------------------------------------------------------
     # Public Ingestion Interface
@@ -286,6 +295,7 @@ class SmartShelfFusionEngine:
             traj.retracted_from_roi_time = ts
             self.last_retraction_timestamp = ts
             self.last_retraction_shopper_id = shopper_id
+            self.last_retraction_perf_ns = time.perf_counter_ns()
             logger.info(
                 f"[POSE] Hand RETRACTED: Shopper '{shopper_id}' exited shelf ROI at t={ts:.3f}"
             )
@@ -319,14 +329,14 @@ class SmartShelfFusionEngine:
         # Update FSM based on weight changes
         self._update_fsm_with_weight(raw_weight, ts)
 
-    def evaluate_fusion(self) -> Optional[Dict[str, Any]]:
+    def evaluate_fusion(self, timestamp: Optional[float] = None) -> Optional[Dict[str, Any]]:
         """Evaluate multi-modal sensor state and execute fusion logic.
 
         Must be invoked at high frequency (e.g., 20-50 Hz) in the main pipeline loop.
         Returns a structured dictionary representing the transaction event, or None
         if no transaction is ready to be committed.
         """
-        now = time.monotonic()
+        now = timestamp if timestamp is not None else time.monotonic()
 
         # Step 1: Check for interaction timeouts
         if self.current_state in (
@@ -359,8 +369,24 @@ class SmartShelfFusionEngine:
 
         # Step 4: Resolve SETTLED_FUSION state
         if self.current_state == FSMState.SETTLED_FUSION:
+            from services.latency_profiler import get_latency_profiler
+            _t_fus = time.perf_counter_ns()
             event = self._resolve_transaction(now)
+            _fus_ns = time.perf_counter_ns() - _t_fus
+            get_latency_profiler().record_stage("fusion", _fus_ns)
             if event is not None:
+                if (
+                    event.transaction_type in (TransactionType.PICK, TransactionType.PUT_BACK)
+                    and (now - self._last_commit_time) < self.config.post_commit_debounce_s
+                ):
+                    logger.info(
+                        f"[FUSION] Debounced {event.transaction_type.value} within "
+                        f"{self.config.post_commit_debounce_s:.1f}s cooldown"
+                    )
+                    self._transition_to(FSMState.IDLE, now)
+                    return None
+                if event.transaction_type in (TransactionType.PICK, TransactionType.PUT_BACK):
+                    self._last_commit_time = now
                 self._transition_to(FSMState.TRANSACTION_COMMITTED, now)
                 # Reset state machine back to IDLE after commit
                 self._transition_to(FSMState.IDLE, now)
@@ -428,6 +454,18 @@ class SmartShelfFusionEngine:
                         dt = abs(ts - self.last_retraction_timestamp)
                         if dt <= self.config.coincidence_window_s:
                             self._transition_to(FSMState.SETTLED_FUSION, ts)
+                    elif abs(settled_delta) >= self.config.min_event_weight_g:
+                        # Hand still inside large SHELF_ROI after pickup/put-back settled
+                        if self._in_roi_settled_since is None:
+                            self._in_roi_settled_since = ts
+                        elif (ts - self._in_roi_settled_since) >= self.config.in_roi_settle_commit_s:
+                            self.last_retraction_timestamp = ts
+                            self.last_retraction_shopper_id = self.active_shopper_id
+                            self._transition_to(FSMState.SETTLED_FUSION, ts)
+                    else:
+                        self._in_roi_settled_since = None
+            else:
+                self._in_roi_settled_since = None
 
     def _transition_to(self, new_state: FSMState, ts: float) -> None:
         """Perform formal state transition with diagnostics logging."""
@@ -438,12 +476,17 @@ class SmartShelfFusionEngine:
             )
             self.current_state = new_state
             self.state_entry_time = ts
+            if new_state == FSMState.SETTLED_FUSION:
+                self.last_settled_entry_perf_ns = time.perf_counter_ns()
+                self.last_settled_entry_perf = time.perf_counter()
 
             if new_state == FSMState.IDLE:
                 self.active_shopper_id = None
                 self.locked_pre_interaction_weight_g = None
                 self.last_retraction_timestamp = None
                 self.last_retraction_shopper_id = None
+                self.last_retraction_perf_ns = None
+                self._in_roi_settled_since = None
 
     # ------------------------------------------------------------------------
     # Variance-Based Settling & Debounce Filter

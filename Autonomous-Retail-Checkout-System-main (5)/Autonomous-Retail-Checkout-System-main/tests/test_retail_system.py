@@ -24,6 +24,7 @@ Tests cover all 15 required test scenarios from Phase 17:
 import unittest
 import time
 import uuid
+from datetime import datetime, timezone
 from decimal import Decimal
 
 import config
@@ -41,10 +42,14 @@ from services.product_service import (
     get_product_by_id, get_product_for_sensor, seed_test_data,
 )
 from services.cart_service import add_item, remove_item, get_cart
-from services.weight_sensor_service import get_sensor_provider, MockWeightSensorProvider
+from services.time_utils import IST_TZ, to_ist, to_ist_iso, format_ist
+from services.weight_sensor_service import (
+    get_sensor_provider, MockWeightSensorProvider, WeightStabilityFilter,
+    WeightDeltaDetector, parse_serial_weight_line,
+)
 from services.weight_event_service import process_weight_event, _last_event_time
 from services.shelf_roi_service import (
-    is_person_in_shelf_roi, is_person_in_exit_roi,
+    is_person_in_shelf_roi, is_person_in_exit_roi, check_exit_dwell,
     calculate_bbox_iou, calculate_person_roi_overlap,
     get_shelf_roi, get_exit_roi, get_shelf_zones,
 )
@@ -191,28 +196,28 @@ class RetailSystemTestCase(unittest.TestCase):
             "interaction_score": 0.85,
         })
 
-        # Shelf weight decreased (1000g -> 800g, delta = -200g) -> Customer TOOK item -> ADD
+        # Shelf weight decreased (1000g -> 750g, delta = -250g) -> Customer TOOK item -> ADD
         _last_event_time.clear()
         evt_add = {
             "event_id": f"EVT_ADD_{uuid.uuid4().hex[:6]}",
-            "sensor_id": "SENSOR_001",  # Product 001 unit_weight = 200g
-            "raw_weight_g": 800.0,
+            "sensor_id": "SENSOR_001",  # Product 001 unit_weight = 250g
+            "raw_weight_g": 750.0,
             "previous_weight_g": 1000.0,
-            "weight_delta_g": -200.0,
+            "weight_delta_g": -250.0,
         }
         res_add = process_weight_event(evt_add, state_mgr=self.state_mgr)
         self.assertTrue(res_add["success"])
         self.assertEqual(res_add["direction"], "ADD")
         self.assertEqual(res_add["quantity"], 1)
 
-        # Shelf weight increased (800g -> 1000g, delta = +200g) -> Customer PUT BACK -> REMOVE
+        # Shelf weight increased (750g -> 1000g, delta = +250g) -> Customer PUT BACK -> REMOVE
         time.sleep(config.WEIGHT_EVENT_DEBOUNCE_SECONDS + 0.1)
         evt_remove = {
             "event_id": f"EVT_REM_{uuid.uuid4().hex[:6]}",
             "sensor_id": "SENSOR_001",
             "raw_weight_g": 1000.0,
-            "previous_weight_g": 800.0,
-            "weight_delta_g": 200.0,
+            "previous_weight_g": 750.0,
+            "weight_delta_g": 250.0,
         }
         res_remove = process_weight_event(evt_remove, state_mgr=self.state_mgr)
         self.assertTrue(res_remove["success"])
@@ -226,8 +231,10 @@ class RetailSystemTestCase(unittest.TestCase):
         p1 = get_product_for_sensor("SENSOR_001")
         self.assertIsNotNone(p1)
         self.assertEqual(p1.product_id, "PRODUCT_001")
-        self.assertEqual(p1.name, "Apple (Fuji)")
-        self.assertEqual(float(p1.unit_weight_g), 200.0)
+        self.assertEqual(p1.name, "Water Bottle")
+        self.assertEqual(float(p1.price), 20.0)
+        self.assertEqual(float(p1.unit_weight_g), 184.0)
+        self.assertEqual(float(p1.weight_tolerance_g), 20.0)
 
         p2 = get_product_for_sensor("SENSOR_002")
         self.assertIsNotNone(p2)
@@ -393,18 +400,19 @@ class RetailSystemTestCase(unittest.TestCase):
         s = get_or_create_active_session(cid)["session"]
         sid = s.session_id
 
-        # Add 2 apples ($2.50 each)
+        # Add 2 Water Bottles (₹20.00 each)
         add_item(sid, "PRODUCT_001", quantity=2)
         cart = get_cart(sid)
         self.assertTrue(cart["success"])
         self.assertEqual(cart["item_count"], 2)
-        self.assertEqual(cart["subtotal"], "5.00")
+        self.assertEqual(cart["subtotal"], "40.00")
+        self.assertEqual(cart["currency_symbol"], "₹")
 
-        # Add 1 banana ($1.75)
+        # Add 1 banana (1.75)
         add_item(sid, "PRODUCT_002", quantity=1)
         cart = get_cart(sid)
         self.assertEqual(cart["item_count"], 3)
-        self.assertEqual(cart["subtotal"], "6.75")
+        self.assertEqual(cart["subtotal"], "41.75")
 
     # ==================================================================
     # TEST 14: Cart item cannot drop below zero quantity
@@ -437,7 +445,10 @@ class RetailSystemTestCase(unittest.TestCase):
         sid = s.session_id
         self.state_mgr.register_session(cid, sid)
 
-        # 1. Unpaid customer cannot exit
+        # Add an item so cart is non-empty (empty carts skip Payment Pending)
+        add_item(sid, "PRODUCT_001", quantity=1)
+
+        # 1. Unpaid customer with non-empty cart cannot exit
         exit_blocked = handle_exit_detection(cid, self.state_mgr)
         self.assertFalse(exit_blocked["exit_allowed"])
         self.assertEqual(exit_blocked["reason"], "payment_required")
@@ -484,7 +495,7 @@ class RetailSystemTestCase(unittest.TestCase):
         # POST /api/shopping/session/<sid>/payment
         resp_pay = self.client.post(f"/api/shopping/session/{sid}/payment", json={"payment_method": "APP"})
         self.assertEqual(resp_pay.status_code, 200)
-        self.assertEqual(resp_pay.get_json()["payment_status"], "PAID")
+        self.assertEqual(resp_pay.get_json()["payment_status"], "NO_PURCHASE")
 
     # ==================================================================
     # TEST 17: Single shelf matrix zone
@@ -521,7 +532,7 @@ class RetailSystemTestCase(unittest.TestCase):
             "session_id": sid,
             "inside_shelf_roi": True,
             "wrist_in_shelf": True,
-            "interaction_status": "REACHING (Apple (Fuji))",
+            "interaction_status": "REACHING (Water Bottle)",
             "phase": "REACHING",
             "last_interaction_time": time.time(),
             "interaction_score": 0.85,
@@ -532,14 +543,14 @@ class RetailSystemTestCase(unittest.TestCase):
         cart_before = get_cart(sid)
         self.assertEqual(cart_before["item_count"], 0, "Pose interaction alone must NOT add items to cart")
 
-        # 2. Weight drop occurs on shelf (-200g delta on SENSOR_001)
+        # 2. Weight drop occurs on shelf (-250g delta on SENSOR_001)
         _last_event_time.clear()
         evt_pickup = {
             "event_id": f"EVT_FUSION_{uuid.uuid4().hex[:6]}",
             "sensor_id": "SENSOR_001",
-            "raw_weight_g": 800.0,
+            "raw_weight_g": 750.0,
             "previous_weight_g": 1000.0,
-            "weight_delta_g": -200.0,
+            "weight_delta_g": -250.0,
         }
         res = process_weight_event(evt_pickup, state_mgr=self.state_mgr)
 
@@ -587,6 +598,420 @@ class RetailSystemTestCase(unittest.TestCase):
         self.assertEqual(badge, "UNREGISTERED")
         self.assertIsNone(self.state_mgr.get_customer_for_cam2_track(1001))
         self.assertIsNone(self.state_mgr.get_session_for_cam2_track(1001))
+
+    # ==================================================================
+    # TEST 20: Production weight-event API auth, dev-mode guard, and admin test-camera route
+    # ==================================================================
+    def test_20_production_weight_api_and_admin_camera_route(self):
+        # 1. Sensor alias SHELF_01 maps to PRODUCT_001 alongside SENSOR_001
+        shelf_prod = get_product_for_sensor("SHELF_01")
+        self.assertIsNotNone(shelf_prod)
+        self.assertEqual(shelf_prod.product_id, "PRODUCT_001")
+
+        # 2. Dev endpoint must be blocked when DEV_MODE=False
+        orig_dev_mode = config.DEV_MODE
+        orig_api_key = config.SENSOR_API_KEY
+        try:
+            config.DEV_MODE = False
+            config.SENSOR_API_KEY = "test-sensor-secret-key"
+
+            resp_dev = self.client.post("/api/dev/weight-event", json={
+                "event_id": f"EVT_DEV_{uuid.uuid4().hex[:6]}",
+                "sensor_id": "SENSOR_001",
+                "weight_delta_g": -200.0,
+            })
+            self.assertEqual(resp_dev.status_code, 403)
+
+            # 3. Production weight endpoint rejects unauthenticated callers
+            resp_unauth = self.client.post("/api/shopping/weight-event", json={
+                "event_id": f"EVT_UNAUTH_{uuid.uuid4().hex[:6]}",
+                "sensor_id": "SENSOR_001",
+                "weight_delta_g": -200.0,
+            })
+            self.assertEqual(resp_unauth.status_code, 401)
+
+            # 4. Production weight endpoint accepts valid X-API-Key
+            cid = f"TEST_PROD_{uuid.uuid4().hex[:6]}"
+            s_res = get_or_create_active_session(cid)
+            sid = s_res["session"].session_id
+            from app import state_mgr as app_state_mgr
+            app_state_mgr.register_session(cid, sid)
+            app_state_mgr.link_cam2_track(3001, cid, sid)
+            app_state_mgr.set_pose_state(3001, {
+                "customer_id": cid,
+                "session_id": sid,
+                "interaction_status": "INTERACTING",
+                "last_interaction_time": time.time(),
+                "interaction_score": 0.90,
+            })
+            _last_event_time.clear()
+
+            resp_auth = self.client.post(
+                "/api/shopping/weight-event",
+                headers={"X-API-Key": "test-sensor-secret-key"},
+                json={
+                    "event_id": f"EVT_PROD_{uuid.uuid4().hex[:6]}",
+                    "sensor_id": "SENSOR_001",
+                    "raw_weight_g": 800.0,
+                    "previous_weight_g": 1000.0,
+                    "weight_delta_g": -200.0,
+                },
+            )
+            self.assertEqual(resp_auth.status_code, 200)
+            self.assertTrue(resp_auth.get_json()["success"])
+            app_state_mgr.remove_session(cid)
+        finally:
+            config.DEV_MODE = orig_dev_mode
+            config.SENSOR_API_KEY = orig_api_key
+
+        # 5. Admin /admin/api/test-camera route matches static/js/admin.js
+        with self.client.session_transaction() as sess:
+            sess["admin_logged_in"] = True
+        resp_cam = self.client.post("/admin/api/test-camera", json={"entry_cam": "", "shelf_cam": ""})
+        self.assertEqual(resp_cam.status_code, 200)
+        self.assertEqual(resp_cam.get_json(), {"entry_ok": False, "shelf_ok": False})
+
+    # ==================================================================
+    # TEST 21: EXIT ROI far-right edge + bbox-center dwell-time check
+    # ==================================================================
+    def test_21_exit_roi_position_and_dwell_time(self):
+        rx1, ry1, rx2, ry2 = get_exit_roi()
+        self.assertGreaterEqual(rx1, 500, "EXIT_ROI should be along the far-right edge")
+        self.assertLessEqual(rx2 - rx1, 120, "EXIT_ROI should be a narrow edge strip")
+
+        # Seated/standing customer in center or bottom-left is NOT in EXIT ROI
+        seated_center_bbox = (200, 140, 380, 460)
+        bottom_left_bbox = (20, 300, 180, 470)
+        self.assertFalse(is_person_in_exit_roi(seated_center_bbox))
+        self.assertFalse(is_person_in_exit_roi(bottom_left_bbox))
+
+        # Person walking into far-right EXIT ROI (center inside [rx1, rx2] x [ry1, ry2])
+        exit_bbox = (565, 140, 635, 440)
+        self.assertTrue(is_person_in_exit_roi(exit_bbox))
+
+        key = f"TEST_DWELL_{uuid.uuid4().hex[:6]}"
+        met_0, elapsed_0 = check_exit_dwell(key, exit_bbox, now=10.0, dwell_seconds=1.75)
+        self.assertFalse(met_0)
+        self.assertEqual(elapsed_0, 0.0)
+
+        # Still under dwell threshold at +1.0s
+        met_1, elapsed_1 = check_exit_dwell(key, exit_bbox, now=11.0, dwell_seconds=1.75)
+        self.assertFalse(met_1)
+        self.assertAlmostEqual(elapsed_1, 1.0, places=2)
+
+        # Meets dwell threshold at +1.8s
+        met_2, elapsed_2 = check_exit_dwell(key, exit_bbox, now=11.8, dwell_seconds=1.75)
+        self.assertTrue(met_2)
+        self.assertGreaterEqual(elapsed_2, 1.75)
+
+        # Leaving ROI resets dwell
+        check_exit_dwell(key, seated_center_bbox, now=12.5, dwell_seconds=1.75)
+        met_3, elapsed_3 = check_exit_dwell(key, exit_bbox, now=12.6, dwell_seconds=1.75)
+        self.assertFalse(met_3)
+        self.assertEqual(elapsed_3, 0.0)
+
+    # ==================================================================
+    # TEST 22: Stability filter, INR matrix/UI, and weight sensor routes
+    # ==================================================================
+    def test_22_stability_filter_and_dashboard_weight_routes(self):
+        # 1. WeightStabilityFilter rejects single spikes and small fluctuations
+        flt = WeightStabilityFilter(
+            window_size=5, deadband_g=1.5, stability_tolerance_g=5.0,
+            min_delta_g=20.0, debounce_seconds=1.2, settle_seconds=0.2,
+        )
+        for val in (250.0, 250.5, 249.8, 400.0, 250.2):  # 400.0 spike rejected by median
+            out = flt.filter_sample(val)
+        self.assertAlmostEqual(out, 250.0, delta=1.0)
+
+        # Establish baseline and verify small noise doesn't emit delta
+        self.assertIsNone(flt.evaluate_stable_delta(250.0, now=1.0))
+        self.assertIsNone(flt.evaluate_stable_delta(252.0, now=1.3))
+
+        # 2. Dashboard, shelf matrix, and weight sensor endpoints
+        with self.client.session_transaction() as sess:
+            sess["admin_logged_in"] = True
+
+        zones = get_shelf_zones()
+        self.assertEqual(zones[0]["name"], "Water Bottle")
+        self.assertTrue(zones[0]["price"].startswith("₹"))
+
+        resp_status = self.client.get("/api/weight_sensor/status")
+        self.assertEqual(resp_status.status_code, 200)
+        status_json = resp_status.get_json()
+        self.assertTrue(status_json["success"])
+        self.assertEqual(status_json["sensor_id"], "SENSOR_001")
+
+        resp_tare = self.client.post("/api/weight_sensor/tare", json={"sensor_id": "SENSOR_001"})
+        self.assertEqual(resp_tare.status_code, 200)
+        self.assertTrue(resp_tare.get_json()["success"])
+
+        resp_dash = self.client.get("/")
+        self.assertEqual(resp_dash.status_code, 200)
+        html = resp_dash.get_data(as_text=True)
+        self.assertIn("Water Bottle", html)
+        self.assertIn("₹20.00", html)
+        self.assertIn("Live:", html)
+        self.assertIn("Tare", html)
+
+    # ==================================================================
+    # TEST 23: Empty-cart exit skips Payment Pending & ₹0 bill
+    # ==================================================================
+    def test_23_empty_cart_exit_skips_payment_pending(self):
+        cid = f"TEST_EMPTY_{uuid.uuid4().hex[:6]}"
+        s = get_or_create_active_session(cid)["session"]
+        sid = s.session_id
+        self.state_mgr.register_session(cid, sid)
+
+        # Active session API reports requires_payment=False and bill_generated=False
+        resp = self.client.get(f"/api/shopping/customer/{cid}/active-session")
+        self.assertEqual(resp.status_code, 200)
+        sess_json = resp.get_json()["session"]
+        self.assertFalse(sess_json["requires_payment"])
+        self.assertFalse(sess_json["bill_generated"])
+
+        # GlobalStateManager guard allows exit when cart is empty
+        guard = self.state_mgr.evaluate_exit_cart_guard(cid, item_count=0, total=0.0)
+        self.assertTrue(guard["exit_allowed"])
+        self.assertFalse(guard["requires_payment"])
+
+        # Re-register to test handle_exit_detection directly on empty cart
+        self.state_mgr.register_session(cid, sid)
+        exit_res = handle_exit_detection(cid, self.state_mgr)
+        self.assertTrue(exit_res["exit_allowed"])
+        self.assertEqual(exit_res["status"], "COMPLETED")
+        self.assertEqual(exit_res["payment_status"], "NO_PURCHASE")
+        self.assertFalse(exit_res["bill_generated"])
+        self.assertEqual(exit_res["reason"], "empty_cart_no_purchase")
+        self.assertIsNone(self.state_mgr.get_session_for_customer(cid))
+
+        db_sess = get_session_by_id(sid)
+        self.assertEqual(db_sess.status, "COMPLETED")
+        self.assertEqual(db_sess.payment_status, "NO_PURCHASE")
+        self.assertTrue(db_sess.exit_allowed)
+
+    # ==================================================================
+    # TEST 24: Non-empty cart triggers Payment Pending & blocks exit
+    # ==================================================================
+    def test_24_non_empty_cart_triggers_payment_pending(self):
+        cid = f"TEST_NONEMPTY_{uuid.uuid4().hex[:6]}"
+        s = get_or_create_active_session(cid)["session"]
+        sid = s.session_id
+        self.state_mgr.register_session(cid, sid)
+
+        add_item(sid, "PRODUCT_001", quantity=1)
+        resp = self.client.get(f"/api/shopping/customer/{cid}/active-session")
+        self.assertEqual(resp.status_code, 200)
+        sess_json = resp.get_json()["session"]
+        self.assertTrue(sess_json["requires_payment"])
+        self.assertTrue(sess_json["bill_generated"])
+
+        exit_res = handle_exit_detection(cid, self.state_mgr)
+        self.assertFalse(exit_res["exit_allowed"])
+        self.assertEqual(exit_res["status"], "PENDING_PAYMENT")
+        self.assertEqual(exit_res["reason"], "payment_required")
+        self.assertTrue(exit_res["bill_generated"])
+
+        db_sess = get_session_by_id(sid)
+        self.assertEqual(db_sess.status, "PENDING_PAYMENT")
+        self.assertFalse(db_sess.exit_allowed)
+
+        # After paying, exit is allowed
+        pay_res = process_payment(sid, "UPI", state_mgr=self.state_mgr)
+        self.assertTrue(pay_res["success"])
+        self.assertEqual(pay_res["payment_status"], "PAID")
+        self.assertTrue(pay_res["bill_generated"])
+
+        exit_after = handle_exit_detection(cid, self.state_mgr)
+        self.assertTrue(exit_after["exit_allowed"])
+        self.assertEqual(exit_after["status"], "COMPLETED")
+
+    # ==================================================================
+    # TEST 25: IST timestamp formatting & multi-format ESP32 serial parser
+    # ==================================================================
+    def test_25_ist_timestamps_and_serial_parser(self):
+        # 1. Naive UTC datetime -> IST (+05:30)
+        utc_dt = datetime(2026, 12, 15, 20, 25, 0)  # 20:25 UTC = 16 Dec 2026 01:55 AM IST
+        ist_dt = to_ist(utc_dt)
+        self.assertEqual(ist_dt.tzinfo, IST_TZ)
+        self.assertEqual(ist_dt.hour, 1)
+        self.assertEqual(ist_dt.minute, 55)
+        self.assertEqual(to_ist_iso(utc_dt), "2026-12-16T01:55:00+05:30")
+        self.assertEqual(format_ist(utc_dt), "16 Dec 2026, 01:55 AM IST")
+
+        # Aware UTC datetime -> IST
+        aware_utc = datetime(2026, 12, 15, 20, 25, 0, tzinfo=timezone.utc)
+        self.assertEqual(format_ist(aware_utc), "16 Dec 2026, 01:55 AM IST")
+
+        # Session serialization includes +05:30 ISO & IST display string
+        cid = f"TEST_IST_{uuid.uuid4().hex[:6]}"
+        s = get_or_create_active_session(cid)["session"]
+        s_dict = s.to_dict()
+        self.assertTrue(s_dict["started_at"].endswith("+05:30"))
+        self.assertTrue(s_dict["started_at_ist"].endswith("IST"))
+        self.assertEqual(s_dict["timezone"], "Asia/Kolkata")
+
+        # 2. Serial line parser handles JSON, labeled lines, plain numbers, CSV, boot banners
+        self.assertIsNone(parse_serial_weight_line(""))
+        self.assertIsNone(parse_serial_weight_line("ets Jun  8 2016 00:22:57"))
+        self.assertIsNone(parse_serial_weight_line("rst:0x1 (POWERON_RESET),boot:0x13"))
+
+        p_json = parse_serial_weight_line('{"sensor_id":"SENSOR_001","raw":1234,"weight_g":248.75,"ts_ms":500}')
+        self.assertEqual(p_json["weight_g"], 248.75)
+        self.assertEqual(p_json["raw"], 1234)
+
+        p_tare = parse_serial_weight_line('{"event":"TARE_OK","sensor_id":"SENSOR_001","zero_offset":999}')
+        self.assertEqual(p_tare["event"], "TARE_OK")
+
+        p_labeled = parse_serial_weight_line("Weight: 245.50 g")
+        self.assertEqual(p_labeled["weight_g"], 245.50)
+
+        p_plain = parse_serial_weight_line("251.25")
+        self.assertEqual(p_plain["weight_g"], 251.25)
+
+        p_csv = parse_serial_weight_line("1500,249.0")
+        self.assertEqual(p_csv["weight_g"], 249.0)
+
+    # ==================================================================
+    # TEST 26: Automatic WeightDeltaDetector (baseline, settle, cooldown)
+    # ==================================================================
+    def test_26_auto_weight_delta_detector(self):
+        det = WeightDeltaDetector(
+            sensor_id="SENSOR_001",
+            ma_window_size=3,
+            stability_tolerance_g=5.0,
+            settle_seconds=0.6,
+            min_delta_g=45.0,
+            cooldown_seconds=2.0,
+        )
+        # Cold start at 500g: establishes baseline without emitting event
+        self.assertIsNone(det.process_sample(500.0, now=1.0))
+        self.assertIsNone(det.process_sample(501.0, now=1.4))
+        self.assertIsNone(det.process_sample(499.5, now=1.8))
+        self.assertAlmostEqual(det.get_state()["baseline_g"], 500.17, delta=1.5)
+
+        # Bottle removed (-185g -> 315g): ramps through MA(3), settles at ~315g for >= 0.6s
+        self.assertIsNone(det.process_sample(315.0, now=3.0))
+        self.assertIsNone(det.process_sample(315.0, now=3.7))
+        self.assertIsNone(det.process_sample(315.0, now=4.4))
+        drop_evt = det.process_sample(315.0, now=5.1)
+        self.assertIsNotNone(drop_evt)
+        self.assertEqual(drop_evt["event_type"], "WEIGHT_DROP")
+        self.assertLessEqual(drop_evt["delta_g"], -180.0)
+        self.assertAlmostEqual(det.get_state()["baseline_g"], 315.0, delta=1.0)
+
+        # Rapid change inside 2.0s cooldown is suppressed
+        self.assertIsNone(det.process_sample(500.0, now=5.4))
+        self.assertIsNone(det.process_sample(500.0, now=5.8))
+        self.assertIsNone(det.process_sample(500.0, now=6.2))
+        self.assertIsNone(det.process_sample(500.0, now=6.9))
+
+        # After 2.0s cooldown expires, put-back settles and emits WEIGHT_PUTBACK
+        putback_evt = det.process_sample(500.0, now=7.3)
+        self.assertIsNotNone(putback_evt)
+        self.assertEqual(putback_evt["event_type"], "WEIGHT_PUTBACK")
+        self.assertGreaterEqual(putback_evt["delta_g"], 180.0)
+
+    # ==================================================================
+    # TEST 27: Bidirectional ±4s YOLO11n-Pose + Weight Auto Fusion & UI
+    # ==================================================================
+    def test_27_bidirectional_pose_weight_auto_fusion_and_dashboard(self):
+        from services.shelf_fusion_runtime import ShelfFusionRuntime
+
+        cid = f"TEST_AUTO_{uuid.uuid4().hex[:6]}"
+        s = get_or_create_active_session(cid)["session"]
+        sid = s.session_id
+        self.state_mgr.register_session(cid, sid)
+
+        runtime = ShelfFusionRuntime(state_mgr=self.state_mgr, sensor_id="SENSOR_001")
+        try:
+            # Initialize baseline at 500g
+            runtime.on_new_weight_sample(500.0, sample_ts=1.0)
+            runtime.on_new_weight_sample(500.0, sample_ts=1.7)
+
+            # Empty hand reach alone must NOT modify cart
+            runtime.ingest_pose(cid, (300.0, 220.0), None, timestamp=2.0)
+            self.assertEqual(get_cart(sid)["item_count"], 0)
+
+            # Weight bump with NO pose reach within ±4s must be ignored
+            runtime.on_new_weight_sample(300.0, sample_ts=10.0)
+            runtime.on_new_weight_sample(300.0, sample_ts=10.7)
+            runtime.on_new_weight_sample(300.0, sample_ts=11.4)
+            runtime.on_new_weight_sample(300.0, sample_ts=12.1)
+            runtime._expire_pending_weight_events(now=16.5)
+            self.assertEqual(get_cart(sid)["item_count"], 0)
+
+            # Ordering A: Hand enters ZONE A, then WEIGHT_DROP settles within 4s -> Auto Pickup
+            runtime.ingest_pose(cid, None, (310.0, 250.0), timestamp=20.0)
+            runtime.on_new_weight_sample(115.0, sample_ts=20.4)
+            runtime.on_new_weight_sample(115.0, sample_ts=21.1)
+            runtime.on_new_weight_sample(115.0, sample_ts=21.8)
+            runtime.on_new_weight_sample(115.0, sample_ts=22.5)
+            self.assertEqual(get_cart(sid)["item_count"], 1)
+
+            # Ordering B: WEIGHT_PUTBACK settles slightly BEFORE hand reach registers -> Auto Put-Back
+            runtime.on_new_weight_sample(300.0, sample_ts=25.0)
+            runtime.on_new_weight_sample(300.0, sample_ts=25.7)
+            runtime.on_new_weight_sample(300.0, sample_ts=26.4)
+            runtime.on_new_weight_sample(300.0, sample_ts=27.1)
+            self.assertEqual(get_cart(sid)["item_count"], 1)  # Pending until pose reach arrives
+            runtime.ingest_pose(cid, (320.0, 260.0), None, timestamp=28.0)
+            self.assertEqual(get_cart(sid)["item_count"], 0)
+
+            # Dashboard renders live fusion status & Manual Simulation (Debug) toggle
+            with self.client.session_transaction() as sess:
+                sess["admin_logged_in"] = True
+            resp_dash = self.client.get("/")
+            self.assertEqual(resp_dash.status_code, 200)
+            html = resp_dash.get_data(as_text=True)
+            self.assertIn("ESP32 LIVE", html)
+            self.assertIn("Pose Reach:", html)
+            self.assertIn("Last Auto Event:", html)
+            self.assertIn("Manual Simulation (Debug)", html)
+        finally:
+            runtime.stop()
+
+    # ==================================================================
+    # TEST 28: Paid session logout & re-entry allows new shopping
+    # ==================================================================
+    def test_28_paid_session_logout_and_reentry_allows_new_shopping(self):
+        cid = f"TEST_REENTRY_{uuid.uuid4().hex[:6]}"
+        s1 = get_or_create_active_session(cid, camera1_track_id=11)["session"]
+        sid1 = s1.session_id
+        self.state_mgr.register_session(cid, sid1, camera1_track_id=11)
+        add_item(sid1, "PRODUCT_001", quantity=1)
+
+        pay_res = process_payment(sid1, "APP", state_mgr=self.state_mgr)
+        self.assertTrue(pay_res["success"])
+        self.assertEqual(pay_res["payment_status"], "PAID")
+
+        # Cannot add items to an already PAID session
+        add_after_pay = add_item(sid1, "PRODUCT_001", quantity=1)
+        self.assertFalse(add_after_pay["success"])
+
+        # Logout finalizes the lingering PAID session
+        resp_logout = self.client.post("/api/auth/logout", json={"customer_id": cid})
+        self.assertEqual(resp_logout.status_code, 200)
+        self.assertEqual(resp_logout.get_json()["completed_sessions"], 1)
+
+        # Active-session API now shows no active session (ready to shop again)
+        resp_active = self.client.get(f"/api/shopping/customer/{cid}/active-session")
+        self.assertEqual(resp_active.status_code, 200)
+        self.assertFalse(resp_active.get_json()["active"])
+
+        # Re-entering even if a prior PAID session wasn't exited creates a clean ACTIVE session
+        s2 = get_or_create_active_session(cid, camera1_track_id=12, state_mgr=self.state_mgr)["session"]
+        self.assertNotEqual(s2.session_id, sid1)
+        self.assertEqual(s2.status, "ACTIVE")
+        add_item(s2.session_id, "PRODUCT_001", quantity=1)
+        pay2 = process_payment(s2.session_id, "APP", state_mgr=self.state_mgr)
+        self.assertEqual(pay2["payment_status"], "PAID")
+
+        # Without calling logout/exit, re-entering must close s2 and return s3
+        s3 = get_or_create_active_session(cid, camera1_track_id=13, state_mgr=self.state_mgr)["session"]
+        self.assertNotEqual(s3.session_id, s2.session_id)
+        self.assertEqual(s3.status, "ACTIVE")
+        self.assertEqual(get_session_by_id(s2.session_id).status, "COMPLETED")
+        self.assertEqual(get_active_session(cid).session_id, s3.session_id)
 
 
 if __name__ == "__main__":

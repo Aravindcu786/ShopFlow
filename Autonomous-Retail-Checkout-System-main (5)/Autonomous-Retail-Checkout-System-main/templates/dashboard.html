@@ -55,6 +55,7 @@
 
             <!-- Navigation Links -->
             <div class="flex items-center gap-3">
+                <span id="ist_clock" class="hidden sm:inline-flex items-center px-3 py-1.5 rounded-xl bg-slate-900/90 border border-slate-800 text-[11px] font-mono text-slate-300">-- IST</span>
                 <a href="/admin" class="flex items-center gap-2 px-4 py-2 rounded-xl bg-slate-800/90 hover:bg-slate-700/90 border border-slate-700/60 text-slate-200 text-xs font-semibold transition-all hover:scale-105 active:scale-95">
                     <svg class="w-4 h-4 text-blue-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                         <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10.325 4.317c.426-1.756 2.924-1.756 3.35 0a1.724 1.724 0 002.573 1.066c1.543-.94 3.31.826 2.37 2.37a1.724 1.724 0 001.065 2.572c1.756.426 1.756 2.924 0 3.35a1.724 1.724 0 00-1.066 2.573c.94 1.543-.826 3.31-2.37 2.37a1.724 1.724 0 00-2.572 1.065c-.426 1.756-2.924 1.756-3.35 0a1.724 1.724 0 00-2.573-1.066c-1.543.94-3.31-.826-2.37-2.37a1.724 1.724 0 00-1.065-2.572c-1.756-.426-1.756-2.924 0-3.35a1.724 1.724 0 001.066-2.573c-.94-1.543.826-3.31 2.37-2.37.996.608 2.296.07 2.572-1.065z"></path>
@@ -139,14 +140,14 @@
                             <div class="flex items-center gap-3">
                                 <span class="px-2.5 py-1 rounded-lg text-[11px] font-black uppercase tracking-wider bg-blue-500/20 text-blue-400 border border-blue-500/30">Zone A</span>
                                 <div>
-                                    <div class="zone-name text-xs sm:text-sm font-bold text-white truncate max-w-[220px]" title="Apple (Fuji)">Apple (Fuji)</div>
-                                    <div class="zone-price text-sm sm:text-base font-extrabold text-emerald-400 font-mono mt-0.5">$2.50</div>
+                                    <div class="zone-name text-xs sm:text-sm font-bold text-white truncate max-w-[220px]" title="Water Bottle">Water Bottle</div>
+                                    <div class="zone-price text-sm sm:text-base font-extrabold text-emerald-400 font-mono mt-0.5">₹20.00</div>
                                 </div>
                             </div>
                             <div class="flex flex-wrap items-center gap-3 sm:gap-4 text-xs pt-2 sm:pt-0 border-t sm:border-t-0 border-slate-800/80">
                                 <div class="flex items-center gap-1.5 text-slate-400">
                                     <span>Detection:</span>
-                                    <span class="zone-detect font-mono text-slate-200">apple</span>
+                                    <span class="zone-detect font-mono text-slate-200">bottle</span>
                                 </div>
                                 <div class="flex items-center gap-1.5 text-slate-400">
                                     <span>Confidence:</span>
@@ -163,20 +164,50 @@
                         </div>
                     </div>
 
-                    <!-- Shelf Weight Sensor Status & Testing Bar -->
-                    <div class="flex flex-wrap items-center justify-between gap-2.5 p-3 rounded-2xl bg-slate-900/80 border border-slate-800 text-xs">
-                        <div class="flex items-center gap-2 text-slate-300">
-                            <span class="w-2 h-2 rounded-full bg-emerald-400"></span>
-                            <span class="font-bold text-slate-200">Weight Sensor (SENSOR_001)</span>
-                            <span class="text-slate-500 font-mono text-[11px] hidden sm:inline">• Item Pickup requires YOLO Pose + Weight Change</span>
+                    <!-- Shelf Weight Sensor Status & Auto Fusion Controls -->
+                    <div class="flex flex-col gap-2.5 p-3 rounded-2xl bg-slate-900/80 border border-slate-800 text-xs">
+                        <div class="flex flex-wrap items-center justify-between gap-2.5">
+                            <div class="flex flex-wrap items-center gap-2.5 text-slate-300">
+                                <span id="weight_sensor_dot" class="w-2 h-2 rounded-full bg-amber-400"></span>
+                                <span class="font-bold text-slate-200">Weight Sensor (SENSOR_001)</span>
+                                <span id="weight_conn_badge" class="px-2 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wider bg-amber-500/15 text-amber-300 border border-amber-500/30">
+                                    SIMULATION
+                                </span>
+                                <span id="weight_live_readout" class="px-2.5 py-0.5 rounded-lg bg-slate-800/90 border border-slate-700/70 font-mono font-bold text-slate-100 text-[11px]">
+                                    Live: -- g
+                                </span>
+                                <span id="weight_delta_readout" class="px-2 py-0.5 rounded-lg bg-slate-800/70 border border-slate-700/60 font-mono text-slate-400 text-[11px]">
+                                    Base: -- g • Δ -- g
+                                </span>
+                            </div>
+                            <div class="flex flex-wrap items-center gap-2">
+                                <button type="button" onclick="tareWeightSensor()" id="btn_tare" class="px-3 py-1.5 rounded-xl bg-blue-600/20 hover:bg-blue-600/30 text-blue-300 border border-blue-500/30 text-[11px] font-bold transition-all hover:scale-105 active:scale-95 flex items-center gap-1.5 cursor-pointer" title="Send TARE command to ESP32 load cell">
+                                    <span>⌖ Tare</span>
+                                </button>
+                                <button type="button" onclick="toggleManualSimControls()" id="btn_manual_sim_toggle" class="px-2.5 py-1.5 rounded-xl bg-slate-800/90 hover:bg-slate-700/80 text-slate-400 border border-slate-700/70 text-[11px] font-semibold transition-all cursor-pointer" title="Toggle manual simulation debug buttons">
+                                    <span>Manual Simulation (Debug) ▾</span>
+                                </button>
+                            </div>
                         </div>
-                        <div class="flex items-center gap-2">
-                            <button type="button" onclick="triggerSimulatedWeight(-200)" id="btn_pickup" class="px-3 py-1.5 rounded-xl bg-emerald-600/20 hover:bg-emerald-600/30 text-emerald-300 border border-emerald-500/30 text-[11px] font-bold transition-all hover:scale-105 active:scale-95 flex items-center gap-1.5 cursor-pointer" title="Simulate shelf weight decrease of 200g (Item pickup)">
-                                <span>⚖️ Trigger Weight Drop (-200g)</span>
-                            </button>
-                            <button type="button" onclick="triggerSimulatedWeight(200)" id="btn_putback" class="px-3 py-1.5 rounded-xl bg-amber-600/20 hover:bg-amber-600/30 text-amber-300 border border-amber-500/30 text-[11px] font-bold transition-all hover:scale-105 active:scale-95 flex items-center gap-1.5 cursor-pointer" title="Simulate shelf weight increase of 200g (Item put back)">
-                                <span>↩️ Put Back (+200g)</span>
-                            </button>
+
+                        <!-- Live Pose + Weight Auto Fusion Status Indicator -->
+                        <div class="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-800/70 text-[11px]">
+                            <div class="flex flex-wrap items-center gap-2">
+                                <span id="pose_reach_indicator" class="px-2.5 py-0.5 rounded-full bg-slate-800 text-slate-300 border border-slate-700 font-semibold">
+                                    Pose Reach: Idle
+                                </span>
+                                <span id="last_auto_event_indicator" class="px-2.5 py-0.5 rounded-full bg-slate-800/90 text-slate-300 border border-slate-700/70 font-mono">
+                                    Last Auto Event: Waiting for interaction
+                                </span>
+                            </div>
+                            <div id="manual_sim_controls" class="hidden flex-wrap items-center gap-2">
+                                <button type="button" onclick="triggerSimulatedWeight(-200)" id="btn_pickup" class="px-3 py-1 rounded-xl bg-emerald-600/20 hover:bg-emerald-600/30 text-emerald-300 border border-emerald-500/30 text-[11px] font-bold transition-all hover:scale-105 active:scale-95 flex items-center gap-1.5 cursor-pointer" title="Simulate shelf weight decrease of 200g (Item pickup)">
+                                    <span>⚖️ Trigger Weight Drop (-200g)</span>
+                                </button>
+                                <button type="button" onclick="triggerSimulatedWeight(200)" id="btn_putback" class="px-3 py-1 rounded-xl bg-amber-600/20 hover:bg-amber-600/30 text-amber-300 border border-amber-500/30 text-[11px] font-bold transition-all hover:scale-105 active:scale-95 flex items-center gap-1.5 cursor-pointer" title="Simulate shelf weight increase of 200g (Item put back)">
+                                    <span>↩️ Put Back (+200g)</span>
+                                </button>
+                            </div>
                         </div>
                     </div>
                 </div>
@@ -218,6 +249,30 @@
         setupResilientStream('stream_entry', 'overlay_entry', '/video_feed_entry');
         setupResilientStream('stream_shelf', 'overlay_shelf', '/video_feed_shelf');
 
+        // Consistent IST (Asia/Kolkata) formatter for browser UI
+        function formatIST(dateInput) {
+            const d = dateInput ? new Date(dateInput) : new Date();
+            if (isNaN(d.getTime())) return '-- IST';
+            const formatted = new Intl.DateTimeFormat('en-IN', {
+                timeZone: 'Asia/Kolkata',
+                day: '2-digit',
+                month: 'short',
+                year: 'numeric',
+                hour: '2-digit',
+                minute: '2-digit',
+                second: '2-digit',
+                hour12: true,
+            }).format(d);
+            return `${formatted} IST`;
+        }
+
+        function updateISTClock() {
+            const clockEl = document.getElementById('ist_clock');
+            if (clockEl) clockEl.textContent = formatIST();
+        }
+        setInterval(updateISTClock, 1000);
+        updateISTClock();
+
         // Real-Time Shelf Zone Matrix Polling
         async function updateShelfMatrix() {
             try {
@@ -242,7 +297,7 @@
                         nameEl.textContent = z.name || 'Product';
                         nameEl.title = z.name || '';
                     }
-                    if (priceEl) priceEl.textContent = z.price || '$0.00';
+                    if (priceEl) priceEl.textContent = z.price || '₹0.00';
                     if (bboxEl && z.bbox) bboxEl.textContent = `[${z.bbox[0]}-${z.bbox[2]}px]`;
 
                     // Detection information
@@ -299,12 +354,163 @@
         setInterval(updateShelfMatrix, 750);
         updateShelfMatrix();
 
+        let userToggledManualSim = false;
+        let lastKnownLiveState = null;
+
+        function setManualSimExpanded(expanded) {
+            const box = document.getElementById('manual_sim_controls');
+            const toggleBtn = document.getElementById('btn_manual_sim_toggle');
+            if (box) {
+                box.classList.toggle('hidden', !expanded);
+            }
+            if (toggleBtn) {
+                toggleBtn.innerHTML = expanded
+                    ? '<span>Manual Simulation (Debug) ▴</span>'
+                    : '<span>Manual Simulation (Debug) ▾</span>';
+            }
+        }
+
+        function toggleManualSimControls() {
+            const box = document.getElementById('manual_sim_controls');
+            if (!box) return;
+            userToggledManualSim = true;
+            setManualSimExpanded(box.classList.contains('hidden'));
+        }
+
+        // Live ESP32 Weight Sensor Status, Fusion State & Readout Polling
+        async function updateWeightSensorStatus() {
+            try {
+                const res = await fetch('/api/weight_sensor/status');
+                if (!res.ok) return;
+                const data = await res.json();
+                if (!data || !data.success) return;
+
+                const dot = document.getElementById('weight_sensor_dot');
+                const badge = document.getElementById('weight_conn_badge');
+                const readout = document.getElementById('weight_live_readout');
+                const deltaEl = document.getElementById('weight_delta_readout');
+                const reachEl = document.getElementById('pose_reach_indicator');
+                const autoEvtEl = document.getElementById('last_auto_event_indicator');
+                const isLive = !!data.sensor_available;
+
+                if (dot) {
+                    dot.className = isLive
+                        ? 'w-2 h-2 rounded-full bg-emerald-400 animate-pulse'
+                        : 'w-2 h-2 rounded-full bg-amber-400';
+                }
+                if (badge) {
+                    if (isLive) {
+                        badge.textContent = 'ESP32 LIVE';
+                        badge.title = data.serial_port ? `Connected on ${data.serial_port}` : 'Connected via ESP32 serial';
+                        badge.className = 'px-2 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wider bg-emerald-500/15 text-emerald-300 border border-emerald-500/30';
+                    } else {
+                        const shortErr = data.serial_error ? (data.serial_error.length > 42 ? data.serial_error.slice(0, 42) + '…' : data.serial_error) : '';
+                        badge.textContent = shortErr ? `SIMULATION • ${shortErr}` : 'SIMULATION';
+                        badge.title = data.serial_error || 'ESP32 serial not connected; using simulation fallback';
+                        badge.className = 'px-2 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wider bg-amber-500/15 text-amber-300 border border-amber-500/30 max-w-[260px] truncate';
+                    }
+                }
+                if (readout) {
+                    if (typeof data.live_weight_g === 'number' && Number.isFinite(data.live_weight_g)) {
+                        readout.textContent = `Live: ${data.live_weight_g.toFixed(1)} g`;
+                    } else {
+                        readout.textContent = 'Live: -- g';
+                    }
+                }
+                if (deltaEl) {
+                    const dd = data.delta_detector || {};
+                    const baseStr = (typeof dd.baseline_g === 'number' && Number.isFinite(dd.baseline_g)) ? dd.baseline_g.toFixed(1) : '--';
+                    const dVal = (typeof dd.delta_from_baseline_g === 'number' && Number.isFinite(dd.delta_from_baseline_g)) ? dd.delta_from_baseline_g : null;
+                    const deltaStr = dVal !== null ? `${dVal >= 0 ? '+' : ''}${dVal.toFixed(1)}` : '--';
+                    deltaEl.textContent = `Base: ${baseStr} g • Δ ${deltaStr} g`;
+                    if (dVal !== null && Math.abs(dVal) >= (dd.min_delta_g || 45)) {
+                        deltaEl.className = 'px-2 py-0.5 rounded-lg bg-amber-500/15 border border-amber-500/40 font-mono text-amber-300 text-[11px] font-semibold';
+                    } else {
+                        deltaEl.className = 'px-2 py-0.5 rounded-lg bg-slate-800/70 border border-slate-700/60 font-mono text-slate-400 text-[11px]';
+                    }
+                }
+
+                // Only auto-toggle manual sim debug controls if user hasn't toggled manually
+                if (lastKnownLiveState !== isLive) {
+                    lastKnownLiveState = isLive;
+                    if (!userToggledManualSim) {
+                        setManualSimExpanded(false);
+                    }
+                }
+
+                if (reachEl) {
+                    if (data.pose_reach_active) {
+                        const custSuffix = data.pose_reach_customer ? ` (${data.pose_reach_customer})` : '';
+                        reachEl.textContent = `Pose Reach: Active${custSuffix}`;
+                        reachEl.className = 'px-2.5 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 font-semibold';
+                    } else {
+                        reachEl.textContent = 'Pose Reach: Idle';
+                        reachEl.className = 'px-2.5 py-0.5 rounded-full bg-slate-800 text-slate-400 border border-slate-700 font-semibold';
+                    }
+                }
+
+                if (autoEvtEl) {
+                    const lastEvt = data.last_auto_event;
+                    if (lastEvt && lastEvt.summary) {
+                        autoEvtEl.textContent = `Last Auto Event: ${lastEvt.summary}`;
+                        if (lastEvt.success && lastEvt.action === 'ADD') {
+                            autoEvtEl.className = 'px-2.5 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 font-mono font-semibold';
+                        } else if (lastEvt.success && lastEvt.action === 'REMOVE') {
+                            autoEvtEl.className = 'px-2.5 py-0.5 rounded-full bg-amber-500/15 text-amber-300 border border-amber-500/30 font-mono font-semibold';
+                        } else {
+                            autoEvtEl.className = 'px-2.5 py-0.5 rounded-full bg-slate-800 text-slate-300 border border-slate-700 font-mono';
+                        }
+                    } else {
+                        autoEvtEl.textContent = 'Last Auto Event: Waiting for interaction';
+                        autoEvtEl.className = 'px-2.5 py-0.5 rounded-full bg-slate-800/90 text-slate-400 border border-slate-700/70 font-mono';
+                    }
+                }
+            } catch (e) {
+                // Ignore transient polling errors
+            }
+        }
+
+        setInterval(updateWeightSensorStatus, 500);
+        updateWeightSensorStatus();
+
+        // Send TARE command to ESP32 HX711 over backend serial link
+        async function tareWeightSensor() {
+            const btn = document.getElementById('btn_tare');
+            const origText = btn ? btn.innerHTML : '⌖ Tare';
+            try {
+                if (btn) {
+                    btn.classList.add('opacity-50', 'pointer-events-none');
+                    btn.textContent = 'Taring...';
+                }
+                const res = await fetch('/api/weight_sensor/tare', {
+                    method: 'POST',
+                    headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify({sensor_id: 'SENSOR_001'})
+                });
+                const data = await res.json();
+                if (btn) {
+                    btn.textContent = data.sent_to_esp32 ? 'Tared ✓' : (data.success ? 'Sim Tared ✓' : 'No ESP32');
+                    setTimeout(() => {
+                        btn.innerHTML = origText;
+                        btn.classList.remove('opacity-50', 'pointer-events-none');
+                    }, 1200);
+                }
+                updateWeightSensorStatus();
+            } catch (e) {
+                console.error('Tare error:', e);
+                if (btn) {
+                    btn.innerHTML = origText;
+                    btn.classList.remove('opacity-50', 'pointer-events-none');
+                }
+            }
+        }
+
         // Simulate Weight Sensor load cell event for fusion testing
         async function triggerSimulatedWeight(delta) {
+            const btn = delta < 0 ? document.getElementById('btn_pickup') : document.getElementById('btn_putback');
             try {
-                const btn = delta < 0 ? document.getElementById('btn_pickup') : document.getElementById('btn_putback');
                 if (btn) btn.classList.add('opacity-50', 'pointer-events-none');
-                const res = await fetch('/api/dev/weight-event', {
+                const res = await fetch('/api/shopping/weight-event', {
                     method: 'POST',
                     headers: {'Content-Type': 'application/json'},
                     body: JSON.stringify({
@@ -313,11 +519,13 @@
                         weight_delta_g: delta
                     })
                 });
-                const data = await res.json();
-                if (btn) btn.classList.remove('opacity-50', 'pointer-events-none');
+                await res.json();
                 updateShelfMatrix();
+                updateWeightSensorStatus();
             } catch (e) {
                 console.error('Weight event error:', e);
+            } finally {
+                if (btn) btn.classList.remove('opacity-50', 'pointer-events-none');
             }
         }
     </script>

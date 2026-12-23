@@ -1,0 +1,13 @@
+train: ../train/images
+val: ../valid/images
+test: ../test/images
+
+nc: 9
+names: ['2pro240ml', 'Welch355ml', 'apple250ml', 'bongbong340ml', 'coca350ml', 'geto240ml', 'orange250ml', 'pine250ml', 'sprite335ml']
+
+roboflow:
+  workspace: drink-ytqpj
+  project: drink-caxnx
+  version: 2
+  license: CC BY 4.0
+  url: https://universe.roboflow.com/drink-ytqpj/drink-caxnx/dataset/2

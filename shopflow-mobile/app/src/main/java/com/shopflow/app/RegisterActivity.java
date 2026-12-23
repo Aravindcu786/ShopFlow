@@ -14,12 +14,12 @@ import android.util.Patterns;
 import android.widget.TextView;
 import android.widget.Toast;
 
-import androidx.appcompat.app.AppCompatActivity;
 import androidx.core.content.ContextCompat;
 
 import com.google.android.material.button.MaterialButton;
 import com.google.android.material.textfield.TextInputEditText;
 import com.google.android.material.textfield.TextInputLayout;
+import com.shopflow.app.network.ApiClient;
 
 import okhttp3.Call;
 import okhttp3.Callback;
@@ -35,8 +35,7 @@ import java.io.IOException;
 
 public class RegisterActivity extends BaseActivity {
 
-    private static final String BASE_URL = BuildConfig.BASE_URL;
-    private final OkHttpClient client = new OkHttpClient();
+    private final OkHttpClient client = ApiClient.getInstance().getHttpClient();
 
     private TextInputLayout tilFirstName, tilLastName, tilEmail, tilPassword, tilConfirmPassword;
     private TextInputEditText etFirstName, etLastName, etEmail, etPassword, etConfirmPassword;
@@ -184,7 +183,7 @@ public class RegisterActivity extends BaseActivity {
             );
 
             Request request = new Request.Builder()
-                    .url(BASE_URL + "/api/customers/register")
+                    .url(ApiClient.getInstance().getBaseUrl() + "/api/customers/register")
                     .post(body)
                     .addHeader("Content-Type", "application/json")
                     .build();

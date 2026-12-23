@@ -264,6 +264,91 @@ class TestSmartShelfFusionEngine(unittest.TestCase):
         self.assertIsNotNone(event)
         self.assertEqual(event["transaction_type"], TransactionType.UNRESOLVED_DISCARD.value)
 
+    def test_runtime_pose_ingestion_and_status(self):
+        """ShelfFusionRuntime forwards verified wrist keypoints and reports diagnostics."""
+        from state_manager import GlobalStateManager
+        from services.shelf_fusion_runtime import ShelfFusionRuntime
+
+        state_mgr = GlobalStateManager()
+        runtime = ShelfFusionRuntime(state_mgr=state_mgr, sensor_id="SENSOR_001")
+        try:
+            # Feed baseline weight into underlying engine
+            for i in range(12):
+                runtime.engine.process_weight_sample(1000.0, timestamp=1.0 + i * 0.02)
+
+            # Ingest wrist inside default SHELF_ROI (200, 100, 600, 450)
+            runtime.ingest_pose("CUST_RUNTIME", None, (300.0, 250.0))
+            status = runtime.get_status()
+            self.assertEqual(status["sensor_id"], "SENSOR_001")
+            self.assertEqual(status["fusion"]["active_shopper_id"], "CUST_RUNTIME")
+            self.assertEqual(status["fusion"]["fsm_state"], "INSIDE_ROI")
+        finally:
+            runtime.stop()
+
+    def test_post_commit_debounce_prevents_duplicate_pick(self):
+        """A second immediate transaction within post_commit_debounce_s is suppressed."""
+        t = 1.0
+        t = self._feed_stable_weight(1000.0, count=12, start_t=t)
+        self.engine.process_pose_keypoints(
+            wrists_dict={"wrist_right": (250.0, 350.0, 0.95)},
+            shopper_id="CUST_DEB",
+            timestamp=t,
+        )
+        t += 0.05
+        self.engine.process_weight_sample(1040.0, timestamp=t)
+        t += 0.05
+        self.engine.process_pose_keypoints(
+            wrists_dict={"wrist_right": (50.0, 150.0, 0.95)},
+            shopper_id="CUST_DEB",
+            timestamp=t,
+        )
+        t += 0.05
+        t = self._feed_stable_weight(750.0, count=12, start_t=t, step=0.02)
+        first_event = self.engine.evaluate_fusion(timestamp=t)
+        self.assertIsNotNone(first_event)
+        self.assertEqual(first_event["transaction_type"], TransactionType.PICK.value)
+
+        # Immediately trigger another drop within 0.3s (< 1.2s cooldown)
+        t += 0.05
+        self.engine.process_pose_keypoints(
+            wrists_dict={"wrist_right": (250.0, 350.0, 0.95)},
+            shopper_id="CUST_DEB",
+            timestamp=t,
+        )
+        t += 0.05
+        self.engine.process_weight_sample(790.0, timestamp=t)
+        t += 0.05
+        self.engine.process_pose_keypoints(
+            wrists_dict={"wrist_right": (50.0, 150.0, 0.95)},
+            shopper_id="CUST_DEB",
+            timestamp=t,
+        )
+        t += 0.05
+        t = self._feed_stable_weight(500.0, count=12, start_t=t, step=0.02)
+        second_event = self.engine.evaluate_fusion(timestamp=t)
+        self.assertIsNone(second_event)
+
+    def test_in_roi_settled_pick_commits_without_full_retraction(self):
+        """If hand stays inside large SHELF_ROI after weight settles, PICK still commits."""
+        t = 1.0
+        t = self._feed_stable_weight(1000.0, count=12, start_t=t)
+        self.engine.process_pose_keypoints(
+            wrists_dict={"wrist_right": (250.0, 350.0, 0.95)},
+            shopper_id="CUST_IN_ROI",
+            timestamp=t,
+        )
+        t += 0.05
+        self.engine.process_weight_sample(1040.0, timestamp=t)
+        self.assertEqual(self.engine.current_state, FSMState.INTERACTION_DETECTED)
+
+        # Weight drops -250g and remains steady for > 0.6s while hand is still in ROI
+        t += 0.05
+        t = self._feed_stable_weight(750.0, count=45, start_t=t, step=0.02)
+        event = self.engine.evaluate_fusion(timestamp=t)
+        self.assertIsNotNone(event)
+        self.assertEqual(event["transaction_type"], TransactionType.PICK.value)
+        self.assertEqual(event["shopper_id"], "CUST_IN_ROI")
+
 
 if __name__ == "__main__":
     unittest.main()

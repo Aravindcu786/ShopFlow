@@ -10,7 +10,7 @@ from typing import Dict, Any
 
 from database.connection import db
 from database.models import WeightEvent
-from services.product_service import get_product_for_sensor
+from services.product_service import get_product_for_sensor, resolve_product_for_sensor_and_vision
 from services.cart_service import add_item, remove_item
 import config
 
@@ -20,14 +20,35 @@ logger = logging.getLogger(__name__)
 _last_event_time: Dict[str, float] = {}
 
 
-def process_weight_event(event_data: Dict[str, Any], state_mgr=None) -> Dict[str, Any]:
+def validate_weight_event_payload(data: Any):
+    """Validate incoming HTTP weight-event JSON payload.
+
+    Returns:
+        Tuple of (is_valid, error_message)
+    """
+    if not isinstance(data, dict) or not data:
+        return False, "JSON request body required"
+
+    for field in ("event_id", "sensor_id"):
+        if not data.get(field):
+            return False, f"{field} is required"
+
+    if "weight_delta_g" not in data and (
+        "raw_weight_g" not in data or "previous_weight_g" not in data
+    ):
+        return False, "Provide weight_delta_g or both raw_weight_g and previous_weight_g"
+
+    return True, None
+
+
+def process_weight_event(event_data: Dict[str, Any], state_mgr=None, pose_mgr=None) -> Dict[str, Any]:
     """Process a weight change event through the full pipeline.
 
     Steps:
     1. Validate and deduplicate
     2. Determine direction (ADD/REMOVE)
     3. Map sensor to product
-    4. Find the customer interacting near the sensor/shelf
+    4. Find the customer interacting near the sensor/shelf (or use pre-fused customer)
     5. Update cart
     6. Persist event record
     """
@@ -36,6 +57,13 @@ def process_weight_event(event_data: Dict[str, Any], state_mgr=None) -> Dict[str
     raw_weight_g = float(event_data.get("raw_weight_g", 0))
     previous_weight_g = float(event_data.get("previous_weight_g", 0))
     weight_delta_g = float(event_data.get("weight_delta_g", raw_weight_g - previous_weight_g))
+    skip_debounce = bool(event_data.get("skip_debounce", False))
+    min_delta_threshold = float(
+        event_data.get("min_delta_override")
+        if event_data.get("min_delta_override") is not None
+        else config.WEIGHT_CHANGE_MIN_GRAMS
+    )
+    quantity_override = event_data.get("quantity_override")
 
     logger.info(f"[WEIGHT] WEIGHT EVENT RECEIVED: {event_id} sensor={sensor_id} delta={weight_delta_g}g")
 
@@ -47,18 +75,19 @@ def process_weight_event(event_data: Dict[str, Any], state_mgr=None) -> Dict[str
 
     # --- Step 2: Debounce ---
     now = time.time()
-    last_time = _last_event_time.get(sensor_id, 0)
-    if now - last_time < config.WEIGHT_EVENT_DEBOUNCE_SECONDS:
-        logger.info(f"[WEIGHT] Debounce: ignoring {event_id} for {sensor_id} (too soon)")
-        _persist_event(event_id, sensor_id, raw_weight_g, previous_weight_g,
-                       weight_delta_g, "UNKNOWN", processing_status="IGNORED")
-        return {"success": False, "message": "Debounced", "processing_status": "IGNORED"}
+    if not skip_debounce:
+        last_time = _last_event_time.get(sensor_id, 0)
+        if now - last_time < config.WEIGHT_EVENT_DEBOUNCE_SECONDS:
+            logger.info(f"[WEIGHT] Debounce: ignoring {event_id} for {sensor_id} (too soon)")
+            _persist_event(event_id, sensor_id, raw_weight_g, previous_weight_g,
+                           weight_delta_g, "UNKNOWN", processing_status="IGNORED")
+            return {"success": False, "message": "Debounced", "processing_status": "IGNORED"}
     _last_event_time[sensor_id] = now
 
     # --- Step 3: Check minimum weight change ---
     abs_delta = abs(weight_delta_g)
-    if abs_delta < config.WEIGHT_CHANGE_MIN_GRAMS:
-        logger.info(f"[WEIGHT] Below threshold: {abs_delta}g < {config.WEIGHT_CHANGE_MIN_GRAMS}g")
+    if abs_delta < min_delta_threshold:
+        logger.info(f"[WEIGHT] Below threshold: {abs_delta}g < {min_delta_threshold}g")
         _persist_event(event_id, sensor_id, raw_weight_g, previous_weight_g,
                        weight_delta_g, "UNKNOWN", processing_status="IGNORED")
         return {"success": False, "message": "Below minimum weight threshold", "processing_status": "IGNORED"}
@@ -77,8 +106,13 @@ def process_weight_event(event_data: Dict[str, Any], state_mgr=None) -> Dict[str
         return {"success": False, "message": "Weight change within stability tolerance",
                 "processing_status": "IGNORED"}
 
-    # --- Step 5: Map sensor to product ---
-    product = get_product_for_sensor(sensor_id)
+    # --- Step 5: Map sensor (and optional vision cue) to product ---
+    product = resolve_product_for_sensor_and_vision(
+        sensor_id,
+        weight_delta_g=weight_delta_g,
+        vision_label=event_data.get("vision_label"),
+        candidate_product_id=event_data.get("product_id_override"),
+    )
     product_id = product.product_id if product else None
     product_name = product.name if product else None
 
@@ -89,16 +123,27 @@ def process_weight_event(event_data: Dict[str, Any], state_mgr=None) -> Dict[str
                 "processing_status": "UNRESOLVED"}
 
     # --- Step 6: Compute quantity ---
-    unit_weight = product.unit_weight_g
-    quantity = max(1, round(abs_delta / unit_weight)) if unit_weight > 0 else 1
+    if quantity_override is not None:
+        quantity = max(1, int(quantity_override))
+    else:
+        unit_weight = product.unit_weight_g
+        quantity = max(1, round(abs_delta / unit_weight)) if unit_weight > 0 else 1
 
     # --- Step 7: Associate customer ---
-    association = _associate_customer(sensor_id, state_mgr)
-    customer_id = association.get("customer_id")
-    session_id = association.get("session_id")
-    cam2_track_id = association.get("cam2_track_id")
-    confidence = association.get("confidence", 0)
-    method = association.get("method", "NONE")
+    if event_data.get("customer_id") and event_data.get("session_id"):
+        customer_id = event_data["customer_id"]
+        session_id = event_data["session_id"]
+        cam2_track_id = event_data.get("cam2_track_id")
+        confidence = float(event_data.get("association_confidence", 0.95))
+        method = event_data.get("association_method", "YOLO11N_POSE_HX711_FUSION")
+        association = {"candidates": []}
+    else:
+        association = _associate_customer(sensor_id, state_mgr)
+        customer_id = association.get("customer_id")
+        session_id = association.get("session_id")
+        cam2_track_id = association.get("cam2_track_id")
+        confidence = association.get("confidence", 0)
+        method = association.get("method", "NONE")
 
     if not customer_id or not session_id:
         logger.warning(f"[WEIGHT] AMBIGUOUS WEIGHT EVENT: {event_id} — no confident customer association")
@@ -111,6 +156,7 @@ def process_weight_event(event_data: Dict[str, Any], state_mgr=None) -> Dict[str
             "success": False,
             "message": "Could not associate weight event with a customer",
             "processing_status": "UNRESOLVED",
+            "association_method": method,
             "product_id": product_id,
             "direction": direction,
             "candidates": association.get("candidates", []),
@@ -148,16 +194,28 @@ def process_weight_event(event_data: Dict[str, Any], state_mgr=None) -> Dict[str
         f"direction={direction} qty={quantity} confidence={confidence:.2f} method={method}"
     )
 
-    # Sync confirmed pickup to state manager so visual overlays/dashboard reflect confirmed pickup
-    if state_mgr and customer_id and direction == "ADD":
+    # Sync confirmed pickup/put-back to state manager and pose manager for overlays/dashboard
+    if customer_id:
         product_dict = {
             "product_id": product_id,
             "name": product_name,
-            "price": f"${float(product.price):.2f}" if hasattr(product, "price") else "$0.00",
+            "price": (
+                f"{config.CURRENCY_SYMBOL}{float(product.price):.2f}"
+                if hasattr(product, "price")
+                else f"{config.CURRENCY_SYMBOL}0.00"
+            ),
             "zone_idx": 0,
         }
-        if hasattr(state_mgr, "record_weight_confirmed_taken"):
-            state_mgr.record_weight_confirmed_taken(customer_id, product_dict, cam2_track_id=cam2_track_id)
+        if direction == "ADD":
+            if state_mgr and hasattr(state_mgr, "record_weight_confirmed_taken"):
+                state_mgr.record_weight_confirmed_taken(customer_id, product_dict, cam2_track_id=cam2_track_id)
+            if pose_mgr and hasattr(pose_mgr, "confirm_weight_taken"):
+                pose_mgr.confirm_weight_taken(customer_id=customer_id, product=product_dict, cam2_track_id=cam2_track_id)
+        elif direction == "REMOVE":
+            if state_mgr and hasattr(state_mgr, "record_weight_confirmed_putback"):
+                state_mgr.record_weight_confirmed_putback(customer_id, product_dict, cam2_track_id=cam2_track_id)
+            if pose_mgr and hasattr(pose_mgr, "confirm_weight_putback"):
+                pose_mgr.confirm_weight_putback(customer_id=customer_id, product=product_dict, cam2_track_id=cam2_track_id)
 
     return {
         "success": True,
@@ -185,33 +243,48 @@ def _associate_customer(sensor_id: str, state_mgr) -> Dict[str, Any]:
     candidates = state_mgr.get_interacting_customers_near_shelf()
 
     if not candidates:
-        # Fallback: if only one active session exists, use it with lower confidence
-        all_sessions = state_mgr.get_all_active_sessions()
-        if len(all_sessions) == 1:
-            cid, sid = next(iter(all_sessions.items()))
-            return {
-                "customer_id": cid,
-                "session_id": sid,
-                "cam2_track_id": None,
-                "confidence": 0.4,
-                "method": "SINGLE_ACTIVE_SESSION",
-            }
-        return {"customer_id": None, "session_id": None, "confidence": 0,
-                "method": "NO_CANDIDATES", "candidates": []}
+        # Strictly require hand/pose interaction near shelf — never auto-add on weight alone.
+        return {
+            "customer_id": None,
+            "session_id": None,
+            "confidence": 0,
+            "method": "NO_HAND_INTERACTION",
+            "candidates": [],
+        }
 
     now = time.time()
+    max_window = float(config.WEIGHT_EVENT_ASSOCIATION_WINDOW_SECONDS)
     scored = []
     for c in candidates:
+        last_ts = float(c.get("last_interaction_time", 0) or 0)
+        time_delta = now - last_ts
+        if last_ts <= 0 or time_delta < -1.0 or time_delta > max_window:
+            # Ignore stale pose states outside the association window
+            continue
         inter_s = c.get("interaction_status", "")
         status_score = 1.0 if any(s in inter_s for s in ("INTERACTING", "GRABBING", "TAKEN", "REACHING")) else 0.5
-        time_delta = now - c.get("last_interaction_time", 0)
-        temporal_score = max(0, 1.0 - time_delta / config.WEIGHT_EVENT_ASSOCIATION_WINDOW_SECONDS)
+        temporal_score = max(0.0, 1.0 - max(0.0, time_delta) / max(0.1, max_window))
         interaction_score = c.get("interaction_score", 0)
 
         total = 0.4 * status_score + 0.35 * temporal_score + 0.25 * interaction_score
         scored.append({**c, "total_score": total})
 
-    scored.sort(key=lambda x: x["total_score"], reverse=True)
+    if not scored:
+        return {
+            "customer_id": None,
+            "session_id": None,
+            "confidence": 0,
+            "method": "STALE_HAND_INTERACTION",
+            "candidates": [],
+        }
+
+    # Deduplicate by customer_id (a single customer may have multiple Cam2 tracks during ID switches)
+    best_by_customer: Dict[str, Dict[str, Any]] = {}
+    for cand in scored:
+        cid = cand["customer_id"]
+        if cid not in best_by_customer or cand["total_score"] > best_by_customer[cid]["total_score"]:
+            best_by_customer[cid] = cand
+    scored = sorted(best_by_customer.values(), key=lambda x: x["total_score"], reverse=True)
     best = scored[0]
 
     # Check for ambiguity
